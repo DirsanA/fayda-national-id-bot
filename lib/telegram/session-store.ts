@@ -2,6 +2,8 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 
+import type { DemoCardData } from "@/lib/pdf-extractor/demo-card-data";
+
 export type SessionState =
   | "IDLE"
   | "WAITING_FOR_FAN"
@@ -9,6 +11,10 @@ export type SessionState =
   | "WAITING_FOR_OTP"
   | "VERIFYING_OTP"
   | "GENERATING_CARD"
+  | "WAITING_FOR_PDF"
+  | "PROCESSING_PDF"
+  | "REVIEWING_PDF_CARD"
+  | "EDITING_PDF_FIELD"
   | "COMPLETED"
   | "CANCELLED";
 
@@ -23,7 +29,41 @@ export interface UserSession {
   requestCount: number;
   lastRequestTime: number;
   activeRequestId?: string;
-  cardTemplate?: "template1" | "template2" | "template3" | "template4";
+  cardTemplate?: "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
+  pendingDemoCard?: DemoCardData;
+  editingDemoField?: string;
+}
+
+// Ephemeral in-memory media buffers strictly isolated per Telegram userId.
+// Never persisted to disk JSON; cleared on cancel/expire/new upload.
+const globalForMedia = globalThis as unknown as {
+  pendingDemoMedia?: Map<number, { photoBuffer?: Buffer; qrBuffer?: Buffer; updatedAt: number }>;
+};
+if (!globalForMedia.pendingDemoMedia) {
+  globalForMedia.pendingDemoMedia = new Map();
+}
+
+export function setPendingDemoMedia(
+  userId: number,
+  media: { photoBuffer?: Buffer; qrBuffer?: Buffer }
+) {
+  globalForMedia.pendingDemoMedia!.set(userId, { ...media, updatedAt: Date.now() });
+}
+
+export function getPendingDemoMedia(
+  userId: number
+): { photoBuffer?: Buffer; qrBuffer?: Buffer } | undefined {
+  const entry = globalForMedia.pendingDemoMedia!.get(userId);
+  if (!entry) return undefined;
+  if (Date.now() - entry.updatedAt > 10 * 60 * 1000) {
+    globalForMedia.pendingDemoMedia!.delete(userId);
+    return undefined;
+  }
+  return entry;
+}
+
+export function clearPendingDemoMedia(userId: number) {
+  globalForMedia.pendingDemoMedia?.delete(userId);
 }
 
 // In-memory mutex locks per user to prevent concurrent race conditions
@@ -166,7 +206,15 @@ export function updateSession(userId: number, partial: Partial<UserSession>): Us
   inMemorySessions.set(userId, updated);
 
   // For critical OTP state transitions, save immediately to disk so hot-reloads or restarts never lose OTP state
-  if (partial.state === "WAITING_FOR_OTP" || partial.state === "WAITING_FOR_FAN" || partial.state === "VERIFYING_OTP") {
+  if (
+    partial.state === "WAITING_FOR_OTP" ||
+    partial.state === "WAITING_FOR_FAN" ||
+    partial.state === "VERIFYING_OTP" ||
+    partial.state === "WAITING_FOR_PDF" ||
+    partial.state === "PROCESSING_PDF" ||
+    partial.state === "REVIEWING_PDF_CARD" ||
+    partial.state === "EDITING_PDF_FIELD"
+  ) {
     saveSessionsNow();
   } else {
     scheduleSaveSessions();
@@ -176,6 +224,7 @@ export function updateSession(userId: number, partial: Partial<UserSession>): Us
 }
 
 export function clearSessionData(userId: number) {
+  clearPendingDemoMedia(userId);
   const session = inMemorySessions.get(userId);
   if (session) {
     session.state = "IDLE";
@@ -183,6 +232,8 @@ export function clearSessionData(userId: number) {
     delete session.faydaSession;
     delete session.phone;
     delete session.activeRequestId;
+    delete session.pendingDemoCard;
+    delete session.editingDemoField;
     session.updatedAt = Date.now();
     scheduleSaveSessions();
   }

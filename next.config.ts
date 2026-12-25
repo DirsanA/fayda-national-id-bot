@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
-  serverExternalPackages: ["@napi-rs/canvas", "sharp"],
+  serverExternalPackages: ["@napi-rs/canvas", "sharp", "pdfjs-dist", "tesseract.js"],
   outputFileTracingIncludes: {
     "/api/**/*": ["./public/**/*"],
   },

@@ -89,6 +89,113 @@ function drawCode128Barcode(
   });
 }
 
+const ETHIOPIC_RUN_RE = /([\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]+)/g;
+
+/**
+ * Draws crisp, genuinely bold mixed Amharic + English text.
+ * - Latin/digits use native Arial Bold (weight 700) with zero fake stroke.
+ * - Ethiopic glyphs use NotoSansEthiopic (registered as weight 400 in @napi-rs/canvas)
+ *   reinforced with a subtle round-joined same-color stroke so visual weight matches
+ *   the bold card headers identically on Windows and Linux serverless runtimes.
+ */
+function drawSmartBoldText(
+  ctx: any,
+  text: string,
+  x: number,
+  y: number,
+  size: number,
+  options: {
+    color?: string;
+    ethStroke?: number;
+    latinFont?: string;
+    align?: "left" | "center" | "right";
+  } = {}
+): number {
+  if (!text) return 0;
+  const {
+    color = "#020617",
+    ethStroke = Math.max(0.4, Number((size * 0.025).toFixed(2))),
+    latinFont = "Arial, sans-serif",
+    align = "left",
+  } = options;
+
+  const segments = text.split(ETHIOPIC_RUN_RE).filter((s) => s.length > 0);
+  const measureSegment = (seg: string) => {
+    const isEth = /[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]/.test(seg);
+    ctx.font = isEth
+      ? `bold ${size}px NotoSansEthiopic, ${latinFont}`
+      : `bold ${size}px ${latinFont}`;
+    return { seg, isEth, width: ctx.measureText(seg).width };
+  };
+
+  ctx.save();
+  ctx.textAlign = "left";
+  ctx.fillStyle = color;
+  ctx.strokeStyle = color;
+  ctx.lineJoin = "round";
+  ctx.miterLimit = 2;
+
+  const measured = segments.map(measureSegment);
+  const totalWidth = measured.reduce((sum, m) => sum + m.width, 0);
+  let currX = align === "center" ? x - totalWidth / 2 : align === "right" ? x - totalWidth : x;
+
+  for (const m of measured) {
+    ctx.font = m.isEth
+      ? `bold ${size}px NotoSansEthiopic, ${latinFont}`
+      : `bold ${size}px ${latinFont}`;
+    if (m.isEth && ethStroke > 0) {
+      ctx.lineWidth = ethStroke;
+      ctx.strokeText(m.seg, currX, y);
+    }
+    ctx.fillText(m.seg, currX, y);
+    currX += m.width;
+  }
+
+  ctx.restore();
+  return totalWidth;
+}
+
+const T56_FRONT_LAYOUT: Record<
+  "template5" | "template6",
+  {
+    textX: number;
+    nameAmhY: number;
+    nameEngY: number;
+    dobY: number;
+    sexY: number;
+    expiryY: number;
+    fanBoxX: number;
+    fanBoxY: number;
+    fanBoxW: number;
+    fanBoxH: number;
+  }
+> = {
+  template5: {
+    textX: 405,
+    nameAmhY: 204,
+    nameEngY: 237,
+    dobY: 329,
+    sexY: 394,
+    expiryY: 461,
+    fanBoxX: 454,
+    fanBoxY: 498,
+    fanBoxW: 280,
+    fanBoxH: 102,
+  },
+  template6: {
+    textX: 396,
+    nameAmhY: 204,
+    nameEngY: 237,
+    dobY: 326,
+    sexY: 387,
+    expiryY: 450,
+    fanBoxX: 448,
+    fanBoxY: 504,
+    fanBoxW: 260,
+    fanBoxH: 102,
+  },
+};
+
 /**
  * High-quality background removal preserving sharp facial details, natural hair,
  * skin tone, clothing, and natural edges with clean RGBA transparency.
@@ -229,7 +336,7 @@ function isolateSubjectClean(srcCanvas: any) {
   return srcCanvas;
 }
 
-export type CardTemplateId = "template1" | "template2" | "template3" | "template4";
+export type CardTemplateId = "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
 
 const TEMPLATE_CONFIG: Record<CardTemplateId, { front: string; back: string }> = {
   template1: {
@@ -250,6 +357,14 @@ const TEMPLATE_CONFIG: Record<CardTemplateId, { front: string; back: string }> =
 
     front: "front4.png",
     back: "card-back-template.png",
+  },
+  template5: {
+    front: "front5.png",
+    back: "back2.png",
+  },
+  template6: {
+    front: "front6.png",
+    back: "back2.png",
   },
 };
 
@@ -295,7 +410,7 @@ async function getBackTemplateImage(templateId: CardTemplateId = "template1"): P
 
 // Background prewarm to guarantee instant 0ms disk latency on any template
 export function prewarmTemplates() {
-  const ids: CardTemplateId[] = ["template1", "template2", "template3", "template4"];
+  const ids: CardTemplateId[] = ["template1", "template2", "template3", "template4", "template5", "template6"];
   for (const id of ids) {
     getFrontTemplateImage(id).catch(() => { });
     getBackTemplateImage(id).catch(() => { });
@@ -372,7 +487,7 @@ export async function renderFrontCardCanvas(
       // 1. Perform background removal for template2 (Modern Blue), template3 (Minimal), and template4.
       // Classic Standard (template1) keeps the original portrait photo as completed.
       let photoSource = rawPhotoImg;
-      if (templateId === "template2" || templateId === "template3" || templateId === "template4") {
+      if (templateId !== "template1") {
         const cleanPhotoCanvas = createCanvas(rawPhotoImg.width, rawPhotoImg.height);
         const cleanCtx = cleanPhotoCanvas.getContext("2d");
         cleanCtx.imageSmoothingEnabled = true;
@@ -395,7 +510,7 @@ export async function renderFrontCardCanvas(
         ctx.clip();
         ctx.drawImage(photoDrawable, photoX, photoY, photoW, photoH);
         ctx.restore();
-      } else if (templateId === "template2") {
+      } else if (templateId === "template2" || templateId === "template5" || templateId === "template6") {
         const targetW = 282;
         const targetH = 354;
         const photoX = 72;
@@ -557,6 +672,64 @@ export async function renderFrontCardCanvas(
     ctx.fillText(data.fanNumber, fanBoxX + fanBoxW / 2, fanBoxY + 26);
     ctx.textAlign = "left";
     drawCode128Barcode(ctx, data.fanNumber, fanBoxX + 12, fanBoxY + 32, fanBoxW - 24, 54);
+  } else if (templateId === "template5" || templateId === "template6") {
+    const layout = T56_FRONT_LAYOUT[templateId];
+    const inkColor = "#020617";
+
+    // Full Name (bold Ethiopic + native Arial Bold English)
+    drawSmartBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, 24, {
+      color: inkColor,
+    });
+    drawSmartBoldText(ctx, data.fullNameEnglish, layout.textX, layout.nameEngY, 22, {
+      color: inkColor,
+    });
+
+    // Date of Birth
+    drawSmartBoldText(
+      ctx,
+      `${data.dateOfBirthEth} | ${dobGregFormatted}`,
+      layout.textX,
+      layout.dobY,
+      21,
+      { color: inkColor }
+    );
+
+    // Sex
+    drawSmartBoldText(
+      ctx,
+      `${data.sexAmharic} | ${data.sexEnglish}`,
+      layout.textX,
+      layout.sexY,
+      21,
+      { color: inkColor }
+    );
+
+    // Date of Expiry
+    drawSmartBoldText(
+      ctx,
+      `${data.dateOfExpiryEth} | ${expiryGregFormatted}`,
+      layout.textX,
+      layout.expiryY,
+      21,
+      { color: inkColor }
+    );
+
+    // FAN number and barcode centered inside the template's preprinted white box (no duplicate box)
+    const fanCenterX = layout.fanBoxX + layout.fanBoxW / 2;
+    const barcodePadX = 14;
+    ctx.fillStyle = inkColor;
+    ctx.font = "bold 21px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(data.fanNumber, fanCenterX, layout.fanBoxY + 29);
+    ctx.textAlign = "left";
+    drawCode128Barcode(
+      ctx,
+      data.fanNumber,
+      layout.fanBoxX + barcodePadX,
+      layout.fanBoxY + 37,
+      layout.fanBoxW - barcodePadX * 2,
+      54
+    );
   }
 
   // 4. Ghost photo - clean, sharp transparent portrait proportioned to match Reference 2
@@ -595,27 +768,60 @@ export async function renderFrontCardCanvas(
   }
 
   // 5. Vertical issue date on left margin
-  ctx.save();
-  ctx.translate(38, 605);
-  ctx.rotate(-Math.PI / 2);
-  ctx.font = "bold 14px NotoSansEthiopic, Arial, sans-serif";
-  ctx.fillStyle = "#C68932";
-  ctx.fillText("የተሰጠበት ቀን: ", 0, 0);
-  const w1 = ctx.measureText("የተሰጠበት ቀን: ").width;
+  if (templateId === "template5" || templateId === "template6") {
+    const issueEth = data.dateOfIssueEth || "";
+    const issueGreg = formatGregorianDate(data.dateOfIssueGreg) || "";
+    const issueLabelColor = templateId === "template6" ? "#3B2F1E" : "#B87A1E";
+    ctx.save();
+    ctx.translate(28, 602);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = "left";
 
-  ctx.fillStyle = "#020617";
-  ctx.font = "bold 14px Arial, sans-serif";
-  ctx.fillText(data.dateOfIssueEth, w1, 0);
-  const w2 = w1 + ctx.measureText(data.dateOfIssueEth).width;
+    let cursorX = 0;
+    const amhLabel = "የተሰጠበት ቀን:";
+    cursorX +=
+      drawSmartBoldText(ctx, amhLabel, cursorX, 0, 14, {
+        color: issueLabelColor,
+        ethStroke: 0.45,
+      }) + 8;
 
-  ctx.fillStyle = "#C68932";
-  ctx.font = "bold 14px Arial, sans-serif";
-  ctx.fillText("   Date of Issue: ", w2, 0);
-  const w3 = w2 + ctx.measureText("   Date of Issue: ").width;
+    ctx.fillStyle = "#020617";
+    ctx.font = "bold 14px Arial, sans-serif";
+    ctx.fillText(issueEth, cursorX, 0);
+    cursorX += ctx.measureText(issueEth).width + 20;
 
-  ctx.fillStyle = "#020617";
-  ctx.fillText(formatGregorianDate(data.dateOfIssueGreg), w3, 0);
-  ctx.restore();
+    const engLabel = "Date of Issue:";
+    ctx.fillStyle = issueLabelColor;
+    ctx.font = "bold 14px Arial, sans-serif";
+    ctx.fillText(engLabel, cursorX, 0);
+    cursorX += ctx.measureText(engLabel).width + 8;
+
+    ctx.fillStyle = "#020617";
+    ctx.fillText(issueGreg, cursorX, 0);
+    ctx.restore();
+  } else {
+    ctx.save();
+    ctx.translate(38, 605);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = "bold 14px NotoSansEthiopic, Arial, sans-serif";
+    ctx.fillStyle = "#C68932";
+    ctx.fillText("የተሰጠበት ቀን: ", 0, 0);
+    const w1 = ctx.measureText("የተሰጠበት ቀን: ").width;
+
+    ctx.fillStyle = "#020617";
+    ctx.font = "bold 14px Arial, sans-serif";
+    ctx.fillText(data.dateOfIssueEth, w1, 0);
+    const w2 = w1 + ctx.measureText(data.dateOfIssueEth).width;
+
+    ctx.fillStyle = "#C68932";
+    ctx.font = "bold 14px Arial, sans-serif";
+    ctx.fillText("   Date of Issue: ", w2, 0);
+    const w3 = w2 + ctx.measureText("   Date of Issue: ").width;
+
+    ctx.fillStyle = "#020617";
+    ctx.fillText(formatGregorianDate(data.dateOfIssueGreg), w3, 0);
+    ctx.restore();
+  }
 
   return canvas;
 }
@@ -687,38 +893,60 @@ export async function renderBackCardCanvas(
     if (qrImg) {
       ctx.drawImage(qrImg, 462, 47, 490, 490);
     }
-  } else if (templateId === "template2") {
+  } else if (templateId === "template2" || templateId === "template5" || templateId === "template6") {
     // 2. PERFECT LINE-BY-LINE ALIGNMENT & SPACING (BACK):
     // Single vertical grid line at x = 60
     const backTextX = 60;
-    ctx.fillStyle = textColor;
+    const isT56 = templateId === "template5" || templateId === "template6";
+    const backInk = isT56 ? "#020617" : textColor;
+    ctx.fillStyle = backInk;
     ctx.textAlign = "left";
 
-    // Phone Number (Label is at y ≈ 38)
-    ctx.font = "23px Arial, sans-serif";
-    ctx.fillText(data.phoneNumber, backTextX, 82);
+    if (isT56) {
+      // Crisp, bold, balanced typography for Templates 5 & 6 shared back2.png
+      drawSmartBoldText(ctx, data.phoneNumber, backTextX, 84, 24, { color: backInk });
 
-    // FONT CLARITY: Sharp, high-contrast font ensuring "(በተገለጠው መሰረት / Self Declared)"
-    // is visible and uses the correct Ge'ez "ጠ" character (\u1320)!
-    ctx.font = "14.5px NotoSansEthiopic, Arial, sans-serif";
-    ctx.fillText("(በተገለጠው መሰረት / Self Declared)", backTextX, 145);
+      drawSmartBoldText(ctx, "(በተገለጠው መሰረት / Self Declared)", backTextX, 147, 14.5, {
+        color: "#0F172A",
+        ethStroke: 0.35,
+      });
 
-    // Stack the Address labels and values with equal vertical spacing (28px step),
-    // ensuring the final line has ample padding (>125px) above the footer.
-    ctx.font = "19px NotoSansEthiopic, Arial, sans-serif";
-    ctx.fillText(data.regionAmharic, backTextX, 246);
-    ctx.font = "19px Arial, sans-serif";
-    ctx.fillText(data.regionEnglish, backTextX, 274);
+      // Paired address hierarchy: 29px within each Amharic/English pair, 34px between groups
+      drawSmartBoldText(ctx, data.regionAmharic, backTextX, 247, 21, { color: backInk });
+      drawSmartBoldText(ctx, data.regionEnglish, backTextX, 276, 20, { color: backInk });
 
-    ctx.font = "19px NotoSansEthiopic, Arial, sans-serif";
-    ctx.fillText(data.subcityAmharic, backTextX, 302);
-    ctx.font = "19px Arial, sans-serif";
-    ctx.fillText(data.subcityEnglish, backTextX, 330);
+      drawSmartBoldText(ctx, data.subcityAmharic, backTextX, 310, 21, { color: backInk });
+      drawSmartBoldText(ctx, data.subcityEnglish, backTextX, 339, 20, { color: backInk });
 
-    ctx.font = "19px NotoSansEthiopic, Arial, sans-serif";
-    ctx.fillText(data.woredaAmharic, backTextX, 358);
-    ctx.font = "19px Arial, sans-serif";
-    ctx.fillText(data.woredaEnglish, backTextX, 386);
+      drawSmartBoldText(ctx, data.woredaAmharic, backTextX, 373, 21, { color: backInk });
+      drawSmartBoldText(ctx, data.woredaEnglish, backTextX, 402, 20, { color: backInk });
+    } else {
+      // Phone Number (Label is at y ≈ 38)
+      ctx.font = "23px Arial, sans-serif";
+      ctx.fillText(data.phoneNumber, backTextX, 82);
+
+      // FONT CLARITY: Sharp, high-contrast font ensuring "(በተገለጠው መሰረት / Self Declared)"
+      // is visible and uses the correct Ge'ez "ጠ" character (\u1320)!
+      ctx.font = "14.5px NotoSansEthiopic, Arial, sans-serif";
+      ctx.fillText("(በተገለጠው መሰረት / Self Declared)", backTextX, 145);
+
+      // Stack the Address labels and values with equal vertical spacing (28px step),
+      // ensuring the final line has ample padding (>125px) above the footer.
+      ctx.font = "19px NotoSansEthiopic, Arial, sans-serif";
+      ctx.fillText(data.regionAmharic, backTextX, 246);
+      ctx.font = "19px Arial, sans-serif";
+      ctx.fillText(data.regionEnglish, backTextX, 274);
+
+      ctx.font = "19px NotoSansEthiopic, Arial, sans-serif";
+      ctx.fillText(data.subcityAmharic, backTextX, 302);
+      ctx.font = "19px Arial, sans-serif";
+      ctx.fillText(data.subcityEnglish, backTextX, 330);
+
+      ctx.font = "19px NotoSansEthiopic, Arial, sans-serif";
+      ctx.fillText(data.woredaAmharic, backTextX, 358);
+      ctx.font = "19px Arial, sans-serif";
+      ctx.fillText(data.woredaEnglish, backTextX, 386);
+    }
 
     // CENTER FIN: Vertically and horizontally center numeric string inside its white box,
     // aligning with "ፋይዳ ልዩ ቁጥር | FIN" label on its left.
@@ -728,8 +956,8 @@ export async function renderBackCardCanvas(
     const finBoxH = 51;
 
     ctx.save();
-    ctx.font = "22px Arial, monospace";
-    ctx.fillStyle = textColor;
+    ctx.font = isT56 ? "bold 24px Arial, monospace" : "22px Arial, monospace";
+    ctx.fillStyle = backInk;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(data.finNumber, finBoxX + finBoxW / 2, finBoxY + finBoxH / 2);

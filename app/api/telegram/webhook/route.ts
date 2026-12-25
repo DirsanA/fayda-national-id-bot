@@ -1,8 +1,8 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { handleTelegramUpdate } from "@/lib/telegram/bot-service";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 const processedUpdates = new Set<number>();
 
@@ -47,11 +47,11 @@ export async function POST(req: NextRequest) {
 
     console.log(`[Telegram Webhook] Received update ID: ${updateId ?? "unknown"} (type: ${messageType})`);
 
-    // In Vercel serverless environments, background promises are frozen as soon as a response is sent.
-    // Awaiting handleTelegramUpdate guarantees card generation, API calls, and Telegram replies complete safely.
-    await handleTelegramUpdate(update).catch((handlerErr: unknown) => {
-      const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
-      console.error(`[Telegram Webhook] Error processing update ID ${updateId}:`, msg);
+    after(async () => {
+      await handleTelegramUpdate(update).catch((handlerErr: unknown) => {
+        const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
+        console.error(`[Telegram Webhook] Error processing update ID ${updateId}:`, msg);
+      });
     });
 
     return NextResponse.json({ ok: true });

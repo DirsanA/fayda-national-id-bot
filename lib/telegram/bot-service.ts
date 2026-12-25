@@ -1,3 +1,4 @@
+import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { mapFaydaJsonResponseToIdData } from "@/lib/fayda-mapper";
 import {
   renderFrontCardBuffer,
@@ -12,6 +13,8 @@ import {
   checkRateLimit,
   acquireUserLock,
   releaseUserLock,
+  setPendingDemoMedia,
+  getPendingDemoMedia,
 } from "@/lib/telegram/session-store";
 import {
   findCustomerByTelegramId,
@@ -20,6 +23,21 @@ import {
   upsertCustomer,
   updateCustomerCardTemplate,
 } from "@/lib/models/customer";
+import {
+  downloadTelegramDocumentToBuffer,
+  extractPdfDocument,
+  formatTelegramReport,
+  splitReportForTelegram,
+  mapExtractionToDemoCard,
+  stripDemoCardBuffers,
+  getConflictingDemoFields,
+  applyDemoCardCorrection,
+  EDITABLE_DEMO_FIELDS,
+  renderDemoCardPreviewBuffer,
+  mapDemoCardToEthiopianIdData,
+  type DemoCardData,
+  type DemoCardFieldKey,
+} from "@/lib/pdf-extractor";
 
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 const FAYDA_BASE_URL = "https://otp.affiliate.pro.et/api/v1";
@@ -175,6 +193,7 @@ function buildInsufficientBalanceMessage(userId: number): string {
 export const MAIN_MENU_KEYBOARD = {
   keyboard: [
     [{ text: "🪪 Print ID Card" }, { text: "💰 Balance" }],
+    [{ text: "📄 Extract Information from PDF" }],
     [{ text: "🎨 Card Template" }, { text: "💳 Recharge (Upload Receipt)" }],
     [{ text: "❓ Help" }, { text: "❌ Cancel" }],
   ],
@@ -265,6 +284,288 @@ export async function sendTelegramMessage(
   }
 }
 
+// Low-level Telegram API helper: plain-text message (safe for arbitrary extracted values/Amharic)
+async function sendTelegramPlainMessage(
+  chatId: number,
+  text: string,
+  extra: Record<string, any> = {}
+) {
+  try {
+    const token = getBotToken();
+    const res = await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        ...extra,
+      }),
+    });
+    return await res.json().catch(() => null);
+  } catch (err) {
+    console.error(`[Telegram sendTelegramPlainMessage failed to chat ${chatId}]:`, err);
+    return null;
+  }
+}
+
+// Isolated Phase 1 PDF Extraction handler (never forwards PDFs to admin and never generates an ID)
+async function handlePdfExtractionUpload(
+  message: any,
+  userId: number,
+  chatId: number
+) {
+  const doc = message.document;
+  if (!doc) {
+    await sendTelegramPlainMessage(
+      chatId,
+      "Please upload a PDF document file (.pdf), or tap ❌ Cancel to return to the menu.",
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+    return;
+  }
+
+  const fileName = String(doc.file_name || "document.pdf");
+  const mimeType = String(doc.mime_type || "").toLowerCase();
+  const isPdf = mimeType === "application/pdf" || /\.pdf$/i.test(fileName);
+
+  if (!isPdf) {
+    await sendTelegramPlainMessage(
+      chatId,
+      "Unsupported file type. Please upload a valid PDF document (.pdf), or tap ❌ Cancel to stop.",
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+    return;
+  }
+
+  const MAX_PDF_BYTES = 15 * 1024 * 1024;
+  if (typeof doc.file_size === "number" && doc.file_size > MAX_PDF_BYTES) {
+    await sendTelegramPlainMessage(
+      chatId,
+      "This PDF is too large. Maximum allowed file size is 15 MB. Please upload a smaller PDF.",
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+    return;
+  }
+
+  if (!acquireUserLock(userId)) {
+    return;
+  }
+
+  updateSession(userId, { state: "PROCESSING_PDF", chatId });
+  await sendTelegramAction(chatId, "typing");
+  await sendTelegramPlainMessage(
+    chatId,
+    "⏳ Analyzing your PDF document... Text extraction and OCR fallback (if scanned) may take a few seconds."
+  );
+
+  const actionTimer = setInterval(() => {
+    sendTelegramAction(chatId, "typing").catch(() => {});
+  }, 4500);
+
+  try {
+    const token = getBotToken();
+    const pdfBuffer = await downloadTelegramDocumentToBuffer(
+      doc.file_id,
+      token,
+      userId,
+      MAX_PDF_BYTES
+    );
+
+    const result = await extractPdfDocument(pdfBuffer, {
+      fileName,
+      maxBytes: MAX_PDF_BYTES,
+      maxPages: 20,
+      maxOcrPages: 10,
+      enableOcr: true,
+      enableMediaExtraction: true,
+    });
+
+    if (!result.success) {
+      const reportText = formatTelegramReport(result);
+      await sendTelegramPlainMessage(chatId, reportText, { reply_markup: MAIN_MENU_KEYBOARD });
+      clearSessionData(userId);
+      return;
+    }
+
+    const demoData = mapExtractionToDemoCard(result);
+    setPendingDemoMedia(userId, {
+      photoBuffer: demoData.photoBuffer,
+      qrBuffer: demoData.qrBuffer,
+    });
+    updateSession(userId, {
+      state: "REVIEWING_PDF_CARD",
+      chatId,
+      pendingDemoCard: stripDemoCardBuffers(demoData),
+      editingDemoField: undefined,
+    });
+
+    const conflicts = getConflictingDemoFields(demoData);
+    const reportText = formatTelegramReport(result);
+    const chunks = splitReportForTelegram(reportText);
+
+    if (conflicts.length > 0) {
+      // Never silently choose between conflicting values: let user review/correct first
+      for (let i = 0; i < chunks.length; i++) {
+        await sendTelegramPlainMessage(chatId, chunks[i]);
+      }
+      await sendTelegramPlainMessage(
+        chatId,
+        "⚠️ Conflicting values were detected above. Please choose an action before rendering the SAMPLE / DEMO card:",
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "✏️ Correct a Field", callback_data: "demo_card:edit" }],
+              [{ text: "✅ Render Demo Card Anyway", callback_data: "demo_card:render" }],
+              [{ text: "❌ Cancel & Clear Data", callback_data: "demo_card:cancel" }],
+            ],
+          },
+        }
+      );
+      return;
+    }
+
+    // No conflicts: render and send the SAMPLE / DEMO card preview immediately
+    await renderAndSendDemoCard(userId, chatId, demoData);
+    for (let i = 0; i < chunks.length; i++) {
+      await sendTelegramPlainMessage(chatId, chunks[i]);
+    }
+    await sendTelegramPlainMessage(
+      chatId,
+      "Choose your next action for the extracted PDF data:",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🪪 Generate with My Template", callback_data: "demo_card:to_template" }],
+            [{ text: "✏️ Correct a Field", callback_data: "demo_card:edit" }],
+            [{ text: "✅ Done / Clear Data", callback_data: "demo_card:cancel" }],
+          ],
+        },
+      }
+    );
+  } catch (err) {
+    console.error(`[PDF Extractor] Error for user ${userId}:`, err);
+    const msg = err instanceof Error ? err.message : "An unexpected error occurred while analyzing the PDF.";
+    await sendTelegramPlainMessage(
+      chatId,
+      `📄 PDF ANALYSIS FAILED\n\n━━━━━━━━━━━━━━━━━━\n\nReason: ${msg}\n\nPlease try again or tap ❌ Cancel to return to the menu.\n\n━━━━━━━━━━━━━━━━━━\nNo ID has been generated.`,
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+    clearSessionData(userId);
+  } finally {
+    clearInterval(actionTimer);
+    releaseUserLock(userId);
+  }
+}
+
+function buildEditDemoFieldsKeyboard() {
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < EDITABLE_DEMO_FIELDS.length; i += 2) {
+    const row = [{
+      text: EDITABLE_DEMO_FIELDS[i].label,
+      callback_data: `demo_card:pick:${EDITABLE_DEMO_FIELDS[i].key}`,
+    }];
+    if (i + 1 < EDITABLE_DEMO_FIELDS.length) {
+      row.push({
+        text: EDITABLE_DEMO_FIELDS[i + 1].label,
+        callback_data: `demo_card:pick:${EDITABLE_DEMO_FIELDS[i + 1].key}`,
+      });
+    }
+    rows.push(row);
+  }
+  rows.push([
+    { text: "✅ Render Demo Card", callback_data: "demo_card:render" },
+    { text: "❌ Cancel", callback_data: "demo_card:cancel" },
+  ]);
+  return { inline_keyboard: rows };
+}
+
+async function renderAndSendDemoCard(
+  userId: number,
+  chatId: number,
+  demoData: DemoCardData
+) {
+  await sendTelegramAction(chatId, "upload_photo");
+  try {
+    const media = getPendingDemoMedia(userId);
+    const fullData: DemoCardData = {
+      ...demoData,
+      photoBuffer: demoData.photoBuffer || media?.photoBuffer,
+      qrBuffer: demoData.qrBuffer || media?.qrBuffer,
+    };
+
+    const previewBuffer = await renderDemoCardPreviewBuffer(fullData);
+    const caption =
+      "📄 SAMPLE / DEMO Card Preview\n" +
+      `Fields Found: ${fullData.totalFieldsFound} | Conflicts: ${fullData.conflictingCount} | Missing: ${fullData.missingCount}\n` +
+      "Not an official government credential.";
+
+    const photoRes = await sendTelegramPhoto(
+      chatId,
+      previewBuffer,
+      "pdf-sample-demo-card.png",
+      caption
+    );
+
+    if (!photoRes?.ok) {
+      await sendTelegramPlainMessage(
+        chatId,
+        "⚠️ The SAMPLE / DEMO card image could not be delivered right now. Your extracted text report is shown below."
+      );
+    }
+  } catch (renderErr) {
+    console.error(`[DemoCardRenderer] Failed for user ${userId}:`, renderErr);
+    await sendTelegramPlainMessage(
+      chatId,
+      "⚠️ Failed to render the SAMPLE / DEMO card preview image. Your extracted text report is still available below."
+    );
+  }
+}
+
+async function renderAndSendTemplateCardFromPdf(
+  userId: number,
+  chatId: number,
+  demoData: DemoCardData
+) {
+  await sendTelegramAction(chatId, "upload_document");
+  try {
+    const customerRecord = await findCustomerByTelegramId(userId).catch(() => null);
+    const session = getSession(userId, chatId);
+    const selectedTemplate: CardTemplateId =
+      customerRecord?.cardTemplate || session.cardTemplate || "template1";
+
+    const media = getPendingDemoMedia(userId);
+    const fullData: DemoCardData = {
+      ...demoData,
+      photoBuffer: demoData.photoBuffer || media?.photoBuffer,
+      qrBuffer: demoData.qrBuffer || media?.qrBuffer,
+    };
+
+    const idData = mapDemoCardToEthiopianIdData(fullData);
+    const combinedBuf = await renderCombinedCardBuffer(idData, "color", selectedTemplate);
+
+    const safeFin = (idData.finNumber || "card").replace(/\s+/g, "");
+    const docRes = await sendTelegramDocument(
+      chatId,
+      combinedBuf,
+      `fayda-pdf-card-${safeFin}.png`,
+      `🪪 *Card Generated from PDF* (Template: ${selectedTemplate.toUpperCase()})\n👤 *${idData.fullNameEnglish || idData.fullNameAmharic || "Unknown"}*`
+    );
+
+    if (!docRes?.ok) {
+      await sendTelegramPlainMessage(
+        chatId,
+        "⚠️ Card rendered, but uploading the image to Telegram failed. Please try again."
+      );
+    }
+  } catch (err) {
+    console.error(`[PDF->Template] Render error for user ${userId}:`, err);
+    await sendTelegramPlainMessage(
+      chatId,
+      "⚠️ Could not generate the card using your selected template. Please verify the extracted fields and try again."
+    );
+  }
+}
+
 // Low-level Telegram API helper: answerCallbackQuery
 export async function answerTelegramCallbackQuery(
   callbackQueryId: string,
@@ -348,6 +649,60 @@ export async function sendTelegramPhoto(
   }
 }
 
+async function uploadTelegramDocument(
+  chatId: number,
+  fileBuffer: Buffer,
+  filename: string,
+  mimeType: string,
+  caption?: string,
+  maxRetries = 3,
+  timeoutMs = 120000
+) {
+  const token = getBotToken();
+  let lastError: any = null;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    const formData = new FormData();
+    formData.append("chat_id", String(chatId));
+    const blob = new Blob([new Uint8Array(fileBuffer)], { type: mimeType });
+    formData.append("document", blob, filename);
+
+    if (caption) {
+      formData.append("caption", caption);
+      formData.append("parse_mode", "Markdown");
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const res = await fetch(`${TELEGRAM_API_BASE}/bot${token}/sendDocument`, {
+        method: "POST",
+        body: formData,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        console.error(`[Telegram sendDocument Error] HTTP ${res.status}:`, data);
+      }
+      return data;
+    } catch (err: any) {
+      clearTimeout(timer);
+      lastError = err;
+      const isTimeout = err?.name === "AbortError" || err?.code === "UND_ERR_CONNECT_TIMEOUT";
+      console.warn(`[Telegram sendDocument] Attempt ${attempt}/${maxRetries} failed (${isTimeout ? "Timeout" : err?.message}). Retrying...`);
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    }
+  }
+
+  console.error(`[Telegram sendDocument Network Error]:`, lastError);
+  return null;
+}
+
 // Low-level Telegram API helper: sendDocument (Sends uncompressed PNG file for crisp printing)
 export async function sendTelegramDocument(
   chatId: number,
@@ -355,31 +710,36 @@ export async function sendTelegramDocument(
   filename: string,
   caption?: string
 ) {
-  const token = getBotToken();
-  const formData = new FormData();
-  formData.append("chat_id", String(chatId));
+  const pngResult = await uploadTelegramDocument(
+    chatId,
+    fileBuffer,
+    filename,
+    "image/png",
+    caption,
+    3,
+    120000
+  );
+  if (pngResult?.ok) return pngResult;
 
-  const blob = new Blob([new Uint8Array(fileBuffer)], { type: "image/png" });
-  formData.append("document", blob, filename);
-
-  if (caption) {
-    formData.append("caption", caption);
-    formData.append("parse_mode", "Markdown");
-  }
-
+  console.warn("[Telegram sendDocument] PNG upload failed, retrying with compressed JPEG...");
   try {
-    const res = await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/sendDocument`, {
-      method: "POST",
-      body: formData,
-    }, 3, 35000);
-
-    const data = await res.json().catch(() => null);
-    if (!res.ok || !data?.ok) {
-      console.error(`[Telegram sendDocument Error] HTTP ${res.status}:`, data);
-    }
-    return data;
-  } catch (docErr) {
-    console.error(`[Telegram sendDocument Network Error]:`, docErr);
+    const image = await loadImage(fileBuffer);
+    const canvas = createCanvas(image.width, image.height);
+    canvas.getContext("2d").drawImage(image, 0, 0);
+    const jpegBuffer = canvas.toBuffer("image/jpeg", 80);
+    const jpegFilename = filename.replace(/\.png$/i, ".jpg");
+    console.log(`[Telegram sendDocument] Compressed JPEG size: ${jpegBuffer.length} bytes`);
+    return await uploadTelegramDocument(
+      chatId,
+      jpegBuffer,
+      jpegFilename,
+      "image/jpeg",
+      caption,
+      2,
+      60000
+    );
+  } catch (compressErr) {
+    console.error("[Telegram sendDocument] JPEG fallback failed:", compressErr);
     return null;
   }
 }
@@ -431,37 +791,63 @@ async function verifyFaydaOtp(otp: string, fanNumber: string, session: string, a
   if (!effectiveKey) {
     throw new Error("No Fayda API key configured on server.");
   }
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 120000);
 
-  try {
-    const res = await fetch(`${FAYDA_BASE_URL}/verify-otp-json`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": effectiveKey,
-      },
-      body: JSON.stringify({
-        otp: String(otp).trim(),
-        fanNumber: String(fanNumber).replace(/\s+/g, ""),
-        session,
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
+  const payload = {
+    otp: String(otp).trim(),
+    fanNumber: String(fanNumber).replace(/\s+/g, ""),
+    session,
+  };
 
-    const data = await res.json().catch(() => null);
-    if (!res.ok) {
-      throw new Error(data?.message || `Verification failed (status ${res.status})`);
+  let lastErr: any = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 120000);
+    try {
+      const res = await fetch(`${FAYDA_BASE_URL}/verify-otp-json`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": effectiveKey,
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const baseMsg = data?.message || `Verification failed (status ${res.status})`;
+        const msg = res.status >= 500 ? `${baseMsg} (Fayda service ${res.status}, temporary)` : baseMsg;
+        const e: any = new Error(msg);
+        // 4xx = bad/expired/used OTP or bad request; 5xx = upstream/service issue (retryable)
+        e.faydaRejected = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+        e.status = res.status;
+        console.error(`[Fayda verify-otp-json] HTTP ${res.status} attempt ${attempt}/2:`, data);
+        // Retry transient upstream failures once
+        if (res.status >= 500 && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        throw e;
+      }
+      return data;
+    } catch (err) {
+      clearTimeout(timeoutId);
+      if (err instanceof Error && err.name === "AbortError") {
+        lastErr = new Error("Verification timed out after 120 seconds. Please try again.");
+        if (attempt < 2) continue;
+        throw lastErr;
+      }
+      lastErr = err;
+      const status = (err as any)?.status;
+      if (status >= 500 && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      throw err;
     }
-    return data;
-  } catch (err) {
-    clearTimeout(timeoutId);
-    if (err instanceof Error && err.name === "AbortError") {
-      throw new Error("Verification timed out after 120 seconds. Please try again.");
-    }
-    throw err;
   }
+  throw lastErr || new Error("Verification failed. Please try again.");
 }
 
 // Helper to forward user payment screenshot to Admin Telegram
@@ -593,9 +979,117 @@ export async function handleTelegramUpdate(update: any) {
     const cbUserId = cb.from?.id;
     const cbChatId = cb.message?.chat?.id;
 
+    if (cbData && cbData.startsWith("demo_card:") && cbChatId && cbUserId) {
+      const action = cbData.split(":")[1];
+      const session = getSession(cbUserId, cbChatId);
+
+      if (action === "cancel") {
+        clearSessionData(cbUserId);
+        await answerTelegramCallbackQuery(cbId, "Session cleared");
+        await sendTelegramPlainMessage(
+          cbChatId,
+          "✅ Temporary PDF extraction data has been cleared.",
+          { reply_markup: MAIN_MENU_KEYBOARD }
+        );
+        return;
+      }
+
+      if (!session.pendingDemoCard) {
+        await answerTelegramCallbackQuery(cbId, "Session expired");
+        await sendTelegramPlainMessage(
+          cbChatId,
+          "Your PDF preview session has expired. Tap 📄 Extract Information from PDF to upload a new document.",
+          { reply_markup: MAIN_MENU_KEYBOARD }
+        );
+        return;
+      }
+
+      if (action === "edit") {
+        await answerTelegramCallbackQuery(cbId, "Choose a field");
+        await sendTelegramPlainMessage(
+          cbChatId,
+          "✏️ Select which field you would like to correct:",
+          { reply_markup: buildEditDemoFieldsKeyboard() }
+        );
+        return;
+      }
+
+      if (action === "pick") {
+        const fieldKey = cbData.split(":")[2] as DemoCardFieldKey;
+        const fieldMeta = EDITABLE_DEMO_FIELDS.find((f) => f.key === fieldKey);
+        if (!fieldMeta) {
+          await answerTelegramCallbackQuery(cbId, "Invalid field");
+          return;
+        }
+        const currentVal = session.pendingDemoCard[fieldKey]?.displayValue || "Not found";
+        updateSession(cbUserId, {
+          state: "EDITING_PDF_FIELD",
+          chatId: cbChatId,
+          editingDemoField: fieldKey,
+        });
+        await answerTelegramCallbackQuery(cbId, `Editing ${fieldMeta.label}`);
+        await sendTelegramPlainMessage(
+          cbChatId,
+          `✏️ Editing: ${fieldMeta.label}\nCurrent value: ${currentVal}\n\nSend the corrected value as a text message (or tap ❌ Cancel to abort).`
+        );
+        return;
+      }
+
+      if (action === "to_template") {
+        const conflicts = getConflictingDemoFields(session.pendingDemoCard);
+        if (conflicts.length > 0) {
+          await answerTelegramCallbackQuery(cbId, "Resolve conflicts first");
+          const names = conflicts.map((c) => c.label).join(", ");
+          await sendTelegramPlainMessage(
+            cbChatId,
+            `⚠️ Cannot populate template yet because these fields have conflicting values: ${names}.\n\nPlease correct them first using ✏️ Correct a Field.`,
+            { reply_markup: buildEditDemoFieldsKeyboard() }
+          );
+          return;
+        }
+        await answerTelegramCallbackQuery(cbId, "Generating with your template...");
+        await sendTelegramPlainMessage(cbChatId, "⏳ Generating card using your selected template...");
+        await renderAndSendTemplateCardFromPdf(cbUserId, cbChatId, session.pendingDemoCard);
+        await sendTelegramPlainMessage(
+          cbChatId,
+          "Done! You can edit a field, re-generate, or clear temporary PDF data:",
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "✏️ Correct a Field", callback_data: "demo_card:edit" }],
+                [{ text: "🪪 Re-generate with My Template", callback_data: "demo_card:to_template" }],
+                [{ text: "✅ Done / Clear Data", callback_data: "demo_card:cancel" }],
+              ],
+            },
+          }
+        );
+        return;
+      }
+
+      if (action === "render") {
+        await answerTelegramCallbackQuery(cbId, "Rendering demo card...");
+        await renderAndSendDemoCard(cbUserId, cbChatId, session.pendingDemoCard);
+        await sendTelegramPlainMessage(
+          cbChatId,
+          "Want to populate your selected template, edit a field, or clear this temporary data?",
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🪪 Generate with My Template", callback_data: "demo_card:to_template" }],
+                [{ text: "✏️ Correct a Field", callback_data: "demo_card:edit" }],
+                [{ text: "✅ Done / Clear Data", callback_data: "demo_card:cancel" }],
+              ],
+            },
+          }
+        );
+        return;
+      }
+      return;
+    }
+
     if (cbData && cbData.startsWith("set_template:")) {
       const chosen = cbData.split(":")[1] as CardTemplateId;
-      if (["template1", "template2", "template3", "template4"].includes(chosen)) {
+      if (["template1", "template2", "template3", "template4", "template5", "template6"].includes(chosen)) {
         await updateCustomerCardTemplate(cbUserId, chosen).catch(() => null);
         updateSession(cbUserId, { cardTemplate: chosen });
         await answerTelegramCallbackQuery(cbId, `Selected ${chosen.toUpperCase()}`);
@@ -605,6 +1099,8 @@ export async function handleTelegramUpdate(update: any) {
           template2: "Template 2 (Modern Blue Header)",
           template3: "Template 3 (Minimal)",
           template4: "Template 4 (Custom Front 4)",
+      template5: "Template 5 (Custom Front 5)",
+      template6: "Template 6 (Custom Front 6)",
         };
 
         if (cbChatId) {
@@ -624,6 +1120,31 @@ export async function handleTelegramUpdate(update: any) {
 
   const chatId = message.chat.id;
   const userId = message.from?.id || chatId;
+
+  // If user is in PDF Extraction mode, handle uploaded files locally and NEVER forward to admin
+  const currentSession = getSession(userId, chatId);
+  if (currentSession.state === "PROCESSING_PDF") {
+    if (message.text && (message.text.trim() === "/cancel" || message.text.trim() === "❌ Cancel")) {
+      clearSessionData(userId);
+      releaseUserLock(userId);
+      await sendTelegramMessage(
+        chatId,
+        "PDF extraction session cancelled.",
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
+      return;
+    }
+    await sendTelegramPlainMessage(
+      chatId,
+      "⏳ Your PDF is currently being analyzed. Please wait for the report to finish."
+    );
+    return;
+  }
+
+  if (currentSession.state === "WAITING_FOR_PDF" && (message.document || message.photo)) {
+    await handlePdfExtractionUpload(message, userId, chatId);
+    return;
+  }
 
   // Check if message contains a payment screenshot or PDF receipt (photo or image/pdf document)
   const isReceiptAttachment =
@@ -680,12 +1201,30 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
+  // Handle PDF Information Extraction Menu Command (Phase 1 only)
+  const isExtractPdfCmd =
+    text === "📄 Extract Information from PDF" ||
+    text === "/extract" ||
+    text === "/extractpdf";
+
+  if (isExtractPdfCmd) {
+    clearSessionData(userId);
+    updateSession(userId, { state: "WAITING_FOR_PDF", chatId });
+    await sendTelegramPlainMessage(
+      chatId,
+      "📄 Extract Information from PDF\n\nPlease upload the PDF document you want to analyze (max 15 MB, up to 20 pages).\n\n• Supports English and Amharic documents\n• Automatically runs OCR on scanned pages\n• Your PDF is processed securely and deleted after analysis\n• No ID will be generated\n\nTap ❌ Cancel anytime to stop.",
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+    return;
+  }
+
   // Handle Help Command
   if (text === "/help" || text === "❓ Help") {
     await sendTelegramMessage(
       chatId,
       "ℹ️ *Menu & Commands:*\n\n" +
         "• *🪪 Print ID Card* (`/start`) - Verify FAN and generate print-ready ID cards\n" +
+        "• *📄 Extract Information from PDF* (`/extract`) - Analyze a PDF and extract structured info\n" +
         "• *💰 Balance* (`/balance`) - View your remaining verification count\n" +
         "• *🎨 Card Template* (`/template`) - Switch card layout style\n" +
         "• *💳 Recharge (Upload Receipt)* - Instructions to top up your balance\n" +
@@ -714,6 +1253,8 @@ export async function handleTelegramUpdate(update: any) {
       template2: "Template 2 (Modern Blue Header)",
       template3: "Template 3 (Minimal)",
       template4: "Template 4 (Custom Front 4)",
+      template5: "Template 5 (Custom Front 5)",
+      template6: "Template 6 (Custom Front 6)",
     };
 
     const templateMarkup = {
@@ -740,6 +1281,18 @@ export async function handleTelegramUpdate(update: any) {
           {
             text: `${currentTemplate === "template4" ? "✅ " : ""}4. Template 4`,
             callback_data: "set_template:template4",
+          },
+        ],
+        [
+          {
+            text: `${currentTemplate === "template5" ? "✅ " : ""}5. Template 5`,
+            callback_data: "set_template:template5",
+          },
+        ],
+        [
+          {
+            text: `${currentTemplate === "template6" ? "✅ " : ""}6. Template 6`,
+            callback_data: "set_template:template6",
           },
         ],
       ],
@@ -902,6 +1455,46 @@ export async function handleTelegramUpdate(update: any) {
 
     // 2. Validate current state transitions
     switch (session.state) {
+      case "EDITING_PDF_FIELD": {
+        const fieldKey = session.editingDemoField as DemoCardFieldKey | undefined;
+        if (!fieldKey || !session.pendingDemoCard) {
+          clearSessionData(userId);
+          await sendTelegramPlainMessage(
+            chatId,
+            "Your PDF preview session has expired. Tap 📄 Extract Information from PDF to start again.",
+            { reply_markup: MAIN_MENU_KEYBOARD }
+          );
+          return;
+        }
+
+        const updated = applyDemoCardCorrection(session.pendingDemoCard, fieldKey, text);
+        updateSession(userId, {
+          state: "REVIEWING_PDF_CARD",
+          chatId,
+          pendingDemoCard: stripDemoCardBuffers(updated),
+          editingDemoField: undefined,
+        });
+
+        await sendTelegramPlainMessage(
+          chatId,
+          `✅ Updated ${updated[fieldKey].label} to: ${updated[fieldKey].displayValue}\nRendering updated SAMPLE / DEMO card preview...`
+        );
+        await renderAndSendDemoCard(userId, chatId, updated);
+        await sendTelegramPlainMessage(
+          chatId,
+          "Edit another field or finish and clear temporary PDF data:",
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🪪 Generate with My Template", callback_data: "demo_card:to_template" }],
+                [{ text: "✏️ Correct Another Field", callback_data: "demo_card:edit" }],
+                [{ text: "✅ Done / Clear Data", callback_data: "demo_card:cancel" }],
+              ],
+            },
+          }
+        );
+        break;
+      }
       case "WAITING_FOR_FAN": {
         const cleanFan = text.replace(/[\s-]/g, "");
 
@@ -1037,7 +1630,9 @@ export async function handleTelegramUpdate(update: any) {
           }
 
           if (!verifyResponse?.success || !verifyResponse?.data) {
-            throw new Error(verifyResponse?.message || "Verification failed. Please check the OTP.");
+            const e: any = new Error(verifyResponse?.message || "Verification failed. Please check the OTP.");
+            e.faydaRejected = true;
+            throw e;
           }
 
           // Advance state to GENERATING_CARD
@@ -1068,6 +1663,17 @@ export async function handleTelegramUpdate(update: any) {
           );
           console.log(`[Bot] Document sent result:`, docRes?.ok ? "OK" : JSON.stringify(docRes));
 
+          if (!docRes?.ok) {
+            clearInterval(actionTimer);
+            clearSessionData(userId);
+            await sendTelegramMessage(
+              chatId,
+              `*Card generated, but delivery failed* (network timeout uploading to Telegram). The OTP was already used, so you were NOT charged. Please tap *Print ID Card* to start a new request.`,
+              { reply_markup: MAIN_MENU_KEYBOARD }
+            );
+            break;
+          }
+
           clearInterval(actionTimer);
 
           // Accurately record verification usage: decrement balance by 1, increment usedCount by 1
@@ -1085,14 +1691,27 @@ export async function handleTelegramUpdate(update: any) {
         } catch (err) {
           clearInterval(actionTimer);
           console.error(`[Bot] Verification error for user ${userId}:`, err);
-          // Recoverable state back to WAITING_FOR_OTP so user can re-try OTP code
-          updateSession(userId, { state: "WAITING_FOR_OTP", activeRequestId: undefined });
           const errMsg = err instanceof Error ? err.message : "Verification error occurred";
-          await sendTelegramMessage(
-            chatId,
-            `❌ *Verification Failed:*\n${errMsg}\n\nPlease check your OTP code and try again, or tap *❌ Cancel* to start over.`,
-            { reply_markup: MAIN_MENU_KEYBOARD }
-          );
+          const isRejected = (err as any)?.faydaRejected === true;
+          const isTimeout = err instanceof Error && /timed out/i.test(err.message);
+
+          if (isRejected) {
+            // OTP was rejected/expired/already used by Fayda; session is no longer valid.
+            clearSessionData(userId);
+            await sendTelegramMessage(
+              chatId,
+              `*Verification Failed:*\n${errMsg}\n\nThis OTP may be expired or already used. Tap *Print ID Card* to start a new request.`,
+              { reply_markup: MAIN_MENU_KEYBOARD }
+            );
+          } else {
+            // Network/timeout/unknown error: keep OTP state so user can retry if it wasn't consumed.
+            updateSession(userId, { state: "WAITING_FOR_OTP", activeRequestId: undefined });
+            await sendTelegramMessage(
+              chatId,
+              `*Verification Failed:*\n${errMsg}\n\n${isTimeout ? "The request timed out. If you did not receive a result, wait a moment then try sending the OTP again once." : "Please try sending the OTP again, or tap *Cancel* to start over."}`,
+              { reply_markup: MAIN_MENU_KEYBOARD }
+            );
+          }
         }
         break;
       }
