@@ -158,6 +158,7 @@ export async function extractPdfDocument(
       mediaRes?.fin && mediaRes.finSource
         ? { value: mediaRes.fin, source: mediaRes.finSource }
         : undefined,
+    date_of_expiry: mediaRes?.dateOfExpiry,
     qr_data: mediaRes?.qrData,
     extracted_media_summary,
     media_buffers: mediaRes?.media,

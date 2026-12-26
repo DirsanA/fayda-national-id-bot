@@ -81,6 +81,10 @@ export function formatTelegramReport(result: PdfExtractionResult): string {
     lines.push(`FIN Number: ${result.fin_number.value} [${result.fin_number.source.toUpperCase()}]`);
   }
 
+  if (result.date_of_expiry) {
+    lines.push(`Date of Expiry: ${result.date_of_expiry.raw} [${result.date_of_expiry.source.toUpperCase()}]`);
+  }
+
   if (result.qr_data) {
     const qrParts: string[] = [];
     if (result.qr_data.fan) qrParts.push(`FAN: ${result.qr_data.fan}`);

@@ -18,10 +18,18 @@ export interface DecodedQrData {
   rawText?: string;
 }
 
+export interface ExtractedDateOfExpiry {
+  eth?: string;
+  greg?: string;
+  raw: string;
+  source: "text" | "ocr";
+}
+
 export interface MediaExtractionResult {
   media: ExtractedMediaBuffers;
   fin?: string;
   finSource?: "text" | "qr" | "ocr";
+  dateOfExpiry?: ExtractedDateOfExpiry;
   qrData?: DecodedQrData;
   warnings: string[];
 }
@@ -240,9 +248,49 @@ function findFinInText(text: string, hasDecoyMarker: boolean): string | undefine
   return undefined;
 }
 
+const DATE_TOKEN_RE = /\b(\d{1,2}\/\d{1,2}\/\d{4}|\d{4}\/\d{1,2}\/\d{1,2}|\d{4}\/[A-Za-z]{3}\/\d{1,2})\b/g;
+
+function parseDualExpiryDates(
+  dateTokens: string[],
+  source: "text" | "ocr"
+): ExtractedDateOfExpiry | undefined {
+  if (!dateTokens || dateTokens.length === 0) return undefined;
+
+  const unique = Array.from(new Set(dateTokens.map((d) => d.trim()).filter(Boolean)));
+  if (unique.length === 0) return undefined;
+
+  // Classify Ethiopian (DD/MM/YYYY) vs Gregorian (YYYY/MM/DD or YYYY/Mon/DD)
+  const eth = unique.find((d) => /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(d));
+  const greg = unique.find((d) => /^\d{4}\/(?:\d{1,2}|[A-Za-z]{3})\/\d{1,2}$/.test(d));
+
+  if (eth && greg) {
+    return { eth, greg, raw: `${eth} / ${greg}`, source };
+  }
+  if (eth) {
+    return { eth, raw: eth, source };
+  }
+  if (greg) {
+    return { greg, raw: greg, source };
+  }
+  return { raw: unique.join(" / "), source };
+}
+
+function findDateOfExpiryInText(text: string): ExtractedDateOfExpiry | undefined {
+  const labelRe = /(?:Date\s+of\s+Expiry|Expiry\s+Date|የማብቂያ\s*ቀን|የሚያበቃበት\s*ቀን)[^\n\r]{0,90}/gi;
+  let m: RegExpExecArray | null;
+  while ((m = labelRe.exec(text)) !== null) {
+    const snippet = m[0];
+    const matches = snippet.match(DATE_TOKEN_RE);
+    if (matches && matches.length > 0) {
+      return parseDualExpiryDates(matches.slice(0, 2), "text");
+    }
+  }
+  return undefined;
+}
+
 /**
- * Extracts FIN, decoded QR data, big & small portrait photos, and big & small QR images
- * from an Ethiopian Digital ID Card PDF page.
+ * Extracts FIN, Date of Expiry (Eth & Greg), decoded QR data, portrait photo,
+ * and QR image from an Ethiopian Digital ID Card PDF page.
  */
 export async function extractDigitalIdMedia(
   page: any,
@@ -253,13 +301,19 @@ export async function extractDigitalIdMedia(
   const media: ExtractedMediaBuffers = {};
   let fin: string | undefined;
   let finSource: MediaExtractionResult["finSource"];
+  let dateOfExpiry: ExtractedDateOfExpiry | undefined;
   let qrData: DecodedQrData | undefined;
 
-  // 1. Check embedded text stream for a non-decoy FIN first
+  // 1. Check embedded text stream for a non-decoy FIN and Date of Expiry first
   const textFin = findFinInText(pageText, hasDecoyMarker);
   if (textFin) {
     fin = textFin;
     finSource = "text";
+  }
+
+  const textExpiry = findDateOfExpiryInText(pageText);
+  if (textExpiry) {
+    dateOfExpiry = textExpiry;
   }
 
   // 2. Render full page to high-resolution canvas for reliable big/small crops & QR/FIN decoding
@@ -404,7 +458,31 @@ export async function extractDigitalIdMedia(
         }
       }
     }
+
+    // 6. Targeted high-contrast OCR on the Date of Expiry strip of the right-side front card
+    //    (contains both Ethiopian DD/MM/YYYY and Gregorian YYYY/MM/DD dates, e.g. "13/04/2027 | 2034/12/22")
+    if (!dateOfExpiry) {
+      const expiryStripCanvas = cropCanvasRegion(fullCanvas, 0.68, 0.295, 0.23, 0.055);
+      if (expiryStripCanvas) {
+        try {
+          const expiryPng = preprocessFinStrip(expiryStripCanvas, 3.0);
+          const ocrRes = await recognizePageImage(expiryPng, 20000);
+          const ocrText = (ocrRes.text || "").replace(/\|/g, " ");
+          const fromLabel = findDateOfExpiryInText(ocrText);
+          if (fromLabel) {
+            dateOfExpiry = { ...fromLabel, source: "ocr" };
+          } else {
+            const matches = ocrText.match(DATE_TOKEN_RE);
+            if (matches && matches.length > 0) {
+              dateOfExpiry = parseDualExpiryDates(matches.slice(0, 2), "ocr");
+            }
+          }
+        } catch (err: any) {
+          warnings.push(`Date of Expiry OCR check failed: ${err?.message || "unknown error"}`);
+        }
+      }
+    }
   }
 
-  return { media, fin, finSource, qrData, warnings };
+  return { media, fin, finSource, dateOfExpiry, qrData, warnings };
 }

@@ -348,6 +348,7 @@ export async function renderDemoCardPreviewBuffer(data: DemoCardData): Promise<B
   drawFieldRow(ctx, data.gender, rightX, cardY + 288, rightW, 24);
   drawFieldRow(ctx, data.nationality, rightX, cardY + 366, rightW, 24);
   drawFieldRow(ctx, data.phone_number, rightX, cardY + 444, rightW, 24);
+  drawFieldRow(ctx, data.date_of_expiry, rightX, cardY + 522, rightW, 22);
 
   // Extraction metadata tag at bottom right of front card
   drawMixedText(

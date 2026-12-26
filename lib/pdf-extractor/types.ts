@@ -135,6 +135,12 @@ export interface PdfExtractionResult {
     value: string;
     source: "text" | "qr" | "ocr";
   };
+  date_of_expiry?: {
+    eth?: string;
+    greg?: string;
+    raw: string;
+    source: "text" | "ocr";
+  };
   qr_data?: {
     fan?: string;
     fin?: string;

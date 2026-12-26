@@ -123,6 +123,7 @@ function safeFieldText(field: DemoCardField): string {
 export function mapDemoCardToEthiopianIdData(demo: DemoCardData): EthiopianIdData {
   const name = splitBilingual(demo.full_name);
   const dob = splitDualDate(demo.date_of_birth);
+  const expiry = splitDualDate(demo.date_of_expiry);
   const sex = splitBilingual(demo.gender);
   const nationality = splitBilingual(demo.nationality);
   const region = splitBilingual(demo.region);
@@ -139,8 +140,8 @@ export function mapDemoCardToEthiopianIdData(demo: DemoCardData): EthiopianIdDat
     dateOfBirthGreg: dob.greg,
     sexAmharic: sex.amharic,
     sexEnglish: sex.english,
-    dateOfExpiryEth: "",
-    dateOfExpiryGreg: "",
+    dateOfExpiryEth: expiry.eth,
+    dateOfExpiryGreg: expiry.greg,
     dateOfIssueEth: "",
     dateOfIssueGreg: "",
 

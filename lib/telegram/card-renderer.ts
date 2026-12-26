@@ -107,6 +107,7 @@ function drawSmartBoldText(
   options: {
     color?: string;
     ethStroke?: number;
+    latinStroke?: number;
     latinFont?: string;
     align?: "left" | "center" | "right";
   } = {}
@@ -115,6 +116,7 @@ function drawSmartBoldText(
   const {
     color = "#020617",
     ethStroke = Math.max(0.4, Number((size * 0.025).toFixed(2))),
+    latinStroke = 0,
     latinFont = "Arial, sans-serif",
     align = "left",
   } = options;
@@ -145,6 +147,9 @@ function drawSmartBoldText(
       : `bold ${size}px ${latinFont}`;
     if (m.isEth && ethStroke > 0) {
       ctx.lineWidth = ethStroke;
+      ctx.strokeText(m.seg, currX, y);
+    } else if (!m.isEth && latinStroke > 0) {
+      ctx.lineWidth = latinStroke;
       ctx.strokeText(m.seg, currX, y);
     }
     ctx.fillText(m.seg, currX, y);
@@ -675,13 +680,15 @@ export async function renderFrontCardCanvas(
   } else if (templateId === "template5" || templateId === "template6") {
     const layout = T56_FRONT_LAYOUT[templateId];
     const inkColor = "#020617";
+    const isT6 = templateId === "template6";
 
-    // Full Name (bold Ethiopic + native Arial Bold English)
+    // Full Name (bold Ethiopic + native Arial Bold English; extra subtle weight on template6 English name)
     drawSmartBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, 24, {
       color: inkColor,
     });
     drawSmartBoldText(ctx, data.fullNameEnglish, layout.textX, layout.nameEngY, 22, {
       color: inkColor,
+      latinStroke: isT6 ? 0.55 : 0,
     });
 
     // Date of Birth
@@ -691,18 +698,33 @@ export async function renderFrontCardCanvas(
       layout.textX,
       layout.dobY,
       21,
-      { color: inkColor }
+      { color: inkColor, latinStroke: isT6 ? 0.55 : 0 }
     );
 
-    // Sex
-    drawSmartBoldText(
-      ctx,
-      `${data.sexAmharic} | ${data.sexEnglish}`,
-      layout.textX,
-      layout.sexY,
-      21,
-      { color: inkColor }
-    );
+    // Sex (extra subtle boldness on English sex for template6)
+    if (isT6) {
+      const sexPrefixWidth = drawSmartBoldText(
+        ctx,
+        `${data.sexAmharic} | `,
+        layout.textX,
+        layout.sexY,
+        21,
+        { color: inkColor }
+      );
+      drawSmartBoldText(ctx, data.sexEnglish, layout.textX + sexPrefixWidth, layout.sexY, 21, {
+        color: inkColor,
+        latinStroke: 0.55,
+      });
+    } else {
+      drawSmartBoldText(
+        ctx,
+        `${data.sexAmharic} | ${data.sexEnglish}`,
+        layout.textX,
+        layout.sexY,
+        21,
+        { color: inkColor }
+      );
+    }
 
     // Date of Expiry
     drawSmartBoldText(
@@ -711,7 +733,7 @@ export async function renderFrontCardCanvas(
       layout.textX,
       layout.expiryY,
       21,
-      { color: inkColor }
+      { color: inkColor, latinStroke: isT6 ? 0.55 : 0 }
     );
 
     // FAN number and barcode centered inside the template's preprinted white box (no duplicate box)
@@ -769,35 +791,44 @@ export async function renderFrontCardCanvas(
 
   // 5. Vertical issue date on left margin
   if (templateId === "template5" || templateId === "template6") {
+    const isT6 = templateId === "template6";
+    const issueSize = isT6 ? 16 : 14;
+    const issueEthStroke = isT6 ? 0.55 : 0.45;
+    const issueLatinStroke = isT6 ? 0.45 : 0;
     const issueEth = data.dateOfIssueEth || "";
     const issueGreg = formatGregorianDate(data.dateOfIssueGreg) || "";
-    const issueLabelColor = templateId === "template6" ? "#3B2F1E" : "#B87A1E";
+    const issueLabelColor = isT6 ? "#3B2F1E" : "#B87A1E";
     ctx.save();
-    ctx.translate(28, 602);
+    ctx.translate(isT6 ? 31 : 28, 602);
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = "left";
 
     let cursorX = 0;
     const amhLabel = "የተሰጠበት ቀን:";
     cursorX +=
-      drawSmartBoldText(ctx, amhLabel, cursorX, 0, 14, {
+      drawSmartBoldText(ctx, amhLabel, cursorX, 0, issueSize, {
         color: issueLabelColor,
-        ethStroke: 0.45,
-      }) + 8;
+        ethStroke: issueEthStroke,
+        latinStroke: issueLatinStroke,
+      }) + (isT6 ? 10 : 8);
 
-    ctx.fillStyle = "#020617";
-    ctx.font = "bold 14px Arial, sans-serif";
-    ctx.fillText(issueEth, cursorX, 0);
-    cursorX += ctx.measureText(issueEth).width + 20;
+    cursorX +=
+      drawSmartBoldText(ctx, issueEth, cursorX, 0, issueSize, {
+        color: "#020617",
+        latinStroke: issueLatinStroke,
+      }) + (isT6 ? 22 : 20);
 
     const engLabel = "Date of Issue:";
-    ctx.fillStyle = issueLabelColor;
-    ctx.font = "bold 14px Arial, sans-serif";
-    ctx.fillText(engLabel, cursorX, 0);
-    cursorX += ctx.measureText(engLabel).width + 8;
+    cursorX +=
+      drawSmartBoldText(ctx, engLabel, cursorX, 0, issueSize, {
+        color: issueLabelColor,
+        latinStroke: issueLatinStroke,
+      }) + (isT6 ? 10 : 8);
 
-    ctx.fillStyle = "#020617";
-    ctx.fillText(issueGreg, cursorX, 0);
+    drawSmartBoldText(ctx, issueGreg, cursorX, 0, issueSize, {
+      color: "#020617",
+      latinStroke: issueLatinStroke,
+    });
     ctx.restore();
   } else {
     ctx.save();

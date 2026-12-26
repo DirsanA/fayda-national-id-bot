@@ -3,6 +3,7 @@ import type { ExtractedField, FieldStatus, PdfExtractionResult } from "./types";
 export type DemoCardFieldKey =
   | "full_name"
   | "date_of_birth"
+  | "date_of_expiry"
   | "gender"
   | "nationality"
   | "identification_number"
@@ -27,6 +28,7 @@ export interface DemoCardData {
   // Personal Information
   full_name: DemoCardField;
   date_of_birth: DemoCardField;
+  date_of_expiry: DemoCardField;
   gender: DemoCardField;
   nationality: DemoCardField;
   identification_number: DemoCardField;
@@ -59,6 +61,7 @@ export interface DemoCardData {
 export const EDITABLE_DEMO_FIELDS: ReadonlyArray<{ key: DemoCardFieldKey; label: string }> = [
   { key: "full_name", label: "Full Name" },
   { key: "date_of_birth", label: "Date of Birth" },
+  { key: "date_of_expiry", label: "Date of Expiry" },
   { key: "gender", label: "Gender" },
   { key: "nationality", label: "Nationality" },
   { key: "identification_number", label: "ID / FCN / FAN" },
@@ -128,6 +131,21 @@ export function mapExtractionToDemoCard(result: PdfExtractionResult): DemoCardDa
         status: "not_found",
       };
 
+  const expiryField: DemoCardField = result.date_of_expiry
+    ? {
+        key: "date_of_expiry",
+        label: "Date of Expiry",
+        displayValue: result.date_of_expiry.raw,
+        status: result.date_of_expiry.source === "ocr" ? "needs_review" : "high_confidence",
+        sourceNote: result.date_of_expiry.source.toUpperCase(),
+      }
+    : {
+        key: "date_of_expiry",
+        label: "Date of Expiry",
+        displayValue: "Not found",
+        status: "not_found",
+      };
+
   const photoBuffer = result.media_buffers?.photo;
   const qrBuffer = result.media_buffers?.qr;
 
@@ -140,6 +158,7 @@ export function mapExtractionToDemoCard(result: PdfExtractionResult): DemoCardDa
   return {
     full_name: fieldToDemo(p.full_name, "Full Name"),
     date_of_birth: fieldToDemo(p.date_of_birth, "Date of Birth"),
+    date_of_expiry: expiryField,
     gender: fieldToDemo(p.gender, "Gender"),
     nationality: fieldToDemo(p.nationality, "Nationality"),
     identification_number: fieldToDemo(p.identification_number, "ID / FCN / FAN"),
@@ -154,7 +173,7 @@ export function mapExtractionToDemoCard(result: PdfExtractionResult): DemoCardDa
     documentLanguage: q.document_language,
     pagesProcessed: q.pages_processed,
     ocrPagesCount: q.ocr_pages_count,
-    totalFieldsFound: q.total_fields_found + (result.fin_number ? 1 : 0),
+    totalFieldsFound: q.total_fields_found + (result.fin_number ? 1 : 0) + (result.date_of_expiry ? 1 : 0),
     conflictingCount: q.conflicting_fields,
     needsReviewCount: q.needs_review_fields,
     missingCount: q.missing_fields,
