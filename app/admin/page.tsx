@@ -54,9 +54,17 @@ export default function AdminPage() {
   const [adjustingId, setAdjustingId] = useState<number | null>(null);
   const [adjustInputs, setAdjustInputs] = useState<Record<number, string>>({});
 
-  // Announcement states
+  // Active dashboard tab (keeps announcements lazy-loaded for faster initial load)
+  const [activeTab, setActiveTab] = useState<"customers" | "announcements">("customers");
+
+  // Announcement states (paginated 3 per page, loaded only when Announcements tab is opened)
+  const ANNOUNCEMENTS_PAGE_SIZE = 3;
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [announcementsLoaded, setAnnouncementsLoaded] = useState(false);
   const [announcementsLoading, setAnnouncementsLoading] = useState(false);
+  const [announcementPage, setAnnouncementPage] = useState(1);
+  const [announcementTotalCount, setAnnouncementTotalCount] = useState(0);
+  const [announcementTotalPages, setAnnouncementTotalPages] = useState(1);
   const [announcementSubmitting, setAnnouncementSubmitting] = useState(false);
   const [announcementDeletingId, setAnnouncementDeletingId] = useState<string | null>(null);
   const [announcementPublishingId, setAnnouncementPublishingId] = useState<string | null>(null);
@@ -92,14 +100,20 @@ export default function AdminPage() {
     }
   }, [router]);
 
-  // Fetch admin data only when verified
+  // Fetch core admin data only when verified (announcements load lazily when their tab is opened)
   useEffect(() => {
     if (isAuthenticated === true) {
       fetchCustomers();
       fetchAdminProviderBalance();
-      fetchAnnouncements();
     }
   }, [isAuthenticated]);
+
+  // Lazy-load announcements only when switching to the Announcements tab
+  useEffect(() => {
+    if (isAuthenticated === true && activeTab === "announcements" && !announcementsLoaded) {
+      fetchAnnouncements(1);
+    }
+  }, [isAuthenticated, activeTab, announcementsLoaded]);
 
   function handleLogout() {
     try {
@@ -163,6 +177,7 @@ export default function AdminPage() {
   }
 
   function handleStartAdd() {
+    setActiveTab("customers");
     setEditingUserId(null);
     setTelegramUserId("");
     setTelegramUsername("");
@@ -237,13 +252,23 @@ export default function AdminPage() {
     }
   }
 
-  async function fetchAnnouncements() {
+  async function fetchAnnouncements(pageToLoad: number = announcementPage) {
     setAnnouncementsLoading(true);
     try {
-      const res = await fetch("/api/admin/announcements");
+      const res = await fetch(
+        `/api/admin/announcements?page=${pageToLoad}&limit=${ANNOUNCEMENTS_PAGE_SIZE}`
+      );
       const data = await res.json().catch(() => null);
       if (res.ok && data?.success) {
         setAnnouncements(data.announcements || []);
+        setAnnouncementTotalCount(
+          typeof data.totalCount === "number" ? data.totalCount : (data.announcements || []).length
+        );
+        setAnnouncementTotalPages(
+          typeof data.totalPages === "number" ? Math.max(1, data.totalPages) : 1
+        );
+        setAnnouncementPage(typeof data.page === "number" ? data.page : pageToLoad);
+        setAnnouncementsLoaded(true);
       }
     } catch {
       // Non-fatal
@@ -300,7 +325,7 @@ export default function AdminPage() {
 
       setSuccessMessage(data.message || (publishNow ? "Announcement published!" : "Draft saved!"));
       handleCancelEditAnnouncement();
-      await fetchAnnouncements();
+      await fetchAnnouncements(isEditing ? announcementPage : 1);
     } catch (err: any) {
       setError(err?.message || "Error processing announcement.");
     } finally {
@@ -339,7 +364,7 @@ export default function AdminPage() {
       }
 
       setSuccessMessage(data.message || "Announcement published successfully.");
-      await fetchAnnouncements();
+      await fetchAnnouncements(announcementPage);
     } catch (err: any) {
       setError(err?.message || "Error publishing announcement.");
     } finally {
@@ -370,7 +395,11 @@ export default function AdminPage() {
       if (editingAnnouncementId === id) {
         handleCancelEditAnnouncement();
       }
-      await fetchAnnouncements();
+      const targetPage =
+        announcements.length === 1 && announcementPage > 1
+          ? announcementPage - 1
+          : announcementPage;
+      await fetchAnnouncements(targetPage);
     } catch (err: any) {
       setError(err?.message || "Error deleting announcement.");
     } finally {
@@ -678,6 +707,45 @@ export default function AdminPage() {
           </div>
         </header>
 
+        {/* Navigation Tabs: Customers vs Announcements */}
+        <nav
+          aria-label="Admin sections"
+          className="flex items-center gap-2 border-b border-slate-800/80 pb-3"
+        >
+          <button
+            type="button"
+            onClick={() => setActiveTab("customers")}
+            className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+              activeTab === "customers"
+                ? "bg-emerald-600 text-white shadow-md"
+                : "border border-slate-800 bg-slate-900/70 text-slate-300 hover:bg-slate-800 hover:text-white"
+            }`}
+          >
+            <span>👥 Customers</span>
+            <span className="rounded-full bg-black/25 px-2 py-0.5 text-[11px]">
+              {loading ? "…" : customers.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("announcements")}
+            className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+              activeTab === "announcements"
+                ? "bg-cyan-600 text-white shadow-md"
+                : "border border-slate-800 bg-slate-900/70 text-slate-300 hover:bg-slate-800 hover:text-white"
+            }`}
+          >
+            <span>📢 Announcements</span>
+            {announcementsLoaded && (
+              <span className="rounded-full bg-black/25 px-2 py-0.5 text-[11px]">
+                {announcementTotalCount}
+              </span>
+            )}
+          </button>
+        </nav>
+
+        {activeTab === "customers" && (
+        <>
         {/* Overview Stats Cards: 4 Real-time Summary Cards */}
         <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
           {/* Card 1: Live Admin Provider Key */}
@@ -898,8 +966,11 @@ export default function AdminPage() {
             </div>
           </form>
         </section>
+        </>
+        )}
 
-        {/* Announcements Section */}
+        {/* Announcements Section (separate lazy-loaded tab) */}
+        {activeTab === "announcements" && (
         <section
           id="announcement-section"
           className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:p-6 shadow-xl backdrop-blur-md transition-all"
@@ -923,15 +994,26 @@ export default function AdminPage() {
                 Write, publish, edit, and delete announcements. Published announcements are sent directly to customer Telegram chats.
               </p>
             </div>
-            {editingAnnouncementId && (
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleCancelEditAnnouncement}
-                className="inline-flex min-h-[32px] items-center text-xs font-medium text-slate-400 hover:text-white transition-colors"
+                disabled={announcementsLoading}
+                onClick={() => fetchAnnouncements(announcementPage)}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs font-medium text-slate-300 hover:bg-slate-700 hover:text-white disabled:opacity-50 transition-colors cursor-pointer"
+                title="Refresh announcements"
               >
-                ✕ Cancel Edit
+                🔄 Refresh
               </button>
-            )}
+              {editingAnnouncementId && (
+                <button
+                  type="button"
+                  onClick={handleCancelEditAnnouncement}
+                  className="inline-flex min-h-[32px] items-center text-xs font-medium text-slate-400 hover:text-white transition-colors"
+                >
+                  ✕ Cancel Edit
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Announcement Composer Form */}
@@ -992,7 +1074,7 @@ export default function AdminPage() {
           {/* Announcements List */}
           <div className="mt-4">
             <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Announcement History ({announcements.length})
+              Announcement History ({announcementTotalCount})
             </h3>
             {announcementsLoading ? (
               <div className="py-6 text-center text-xs text-slate-400">Loading announcements...</div>
@@ -1067,12 +1149,59 @@ export default function AdminPage() {
                     </div>
                   </div>
                 ))}
+                {announcementTotalPages > 1 && (
+                  <div className="mt-4 flex flex-col items-center justify-between gap-3 border-t border-slate-800/60 pt-4 sm:flex-row">
+                    <div className="text-xs text-slate-400 text-center sm:text-left">
+                      Showing{" "}
+                      <span className="font-semibold text-white">
+                        {(announcementPage - 1) * ANNOUNCEMENTS_PAGE_SIZE + 1}
+                      </span>{" "}
+                      to{" "}
+                      <span className="font-semibold text-white">
+                        {Math.min(
+                          announcementPage * ANNOUNCEMENTS_PAGE_SIZE,
+                          announcementTotalCount
+                        )}
+                      </span>{" "}
+                      of{" "}
+                      <span className="font-semibold text-white">
+                        {announcementTotalCount}
+                      </span>{" "}
+                      announcements
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={announcementPage <= 1 || announcementsLoading}
+                        onClick={() => fetchAnnouncements(Math.max(1, announcementPage - 1))}
+                        className="inline-flex min-h-[36px] items-center justify-center rounded-lg border border-slate-800 bg-slate-900 px-3 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        ← Prev
+                      </button>
+                      <span className="px-2 text-xs font-medium text-slate-400">
+                        Page {announcementPage} of {announcementTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={announcementPage >= announcementTotalPages || announcementsLoading}
+                        onClick={() =>
+                          fetchAnnouncements(Math.min(announcementTotalPages, announcementPage + 1))
+                        }
+                        className="inline-flex min-h-[36px] items-center justify-center rounded-lg border border-slate-800 bg-slate-900 px-3 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        Next →
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
         </section>
+        )}
 
         {/* Customers Section */}
+        {activeTab === "customers" && (
         <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:p-6 shadow-xl backdrop-blur-md">
           {/* Controls Bar: Search & Actions */}
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-slate-800/60 pb-4">
@@ -1433,6 +1562,7 @@ export default function AdminPage() {
             </>
           )}
         </section>
+        )}
       </div>
     </div>
   );

@@ -30,11 +30,38 @@ async function broadcastAnnouncement(title: string, message: string): Promise<{ 
   return { sent, total: customers.length };
 }
 
-// GET /api/admin/announcements - list all announcements
-export async function GET() {
+// GET /api/admin/announcements - list announcements (supports optional ?page=1&limit=3 pagination)
+export async function GET(req: NextRequest) {
   try {
     const col = await getAnnouncementsCollection();
-    const announcements = await col.find({}).sort({ createdAt: -1 }).toArray();
+    const { searchParams } = new URL(req.url);
+    const pageParam = searchParams.get("page");
+    const limitParam = searchParams.get("limit");
+
+    const usePagination = pageParam !== null || limitParam !== null;
+    const totalCount = await col.countDocuments({});
+
+    let announcements: AnnouncementDocument[];
+    let page = 1;
+    let limit = totalCount || 1;
+    let totalPages = 1;
+
+    if (usePagination) {
+      limit = Math.max(1, Math.min(50, Number.parseInt(limitParam || "3", 10) || 3));
+      totalPages = Math.max(1, Math.ceil(totalCount / limit));
+      const requestedPage = Number.parseInt(pageParam || "1", 10) || 1;
+      page = Math.max(1, Math.min(requestedPage, totalPages));
+      const skip = (page - 1) * limit;
+
+      announcements = await col
+        .find({})
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray();
+    } else {
+      announcements = await col.find({}).sort({ createdAt: -1 }).toArray();
+    }
 
     return NextResponse.json({
       success: true,
@@ -49,6 +76,10 @@ export async function GET() {
         createdAt: a.createdAt,
         updatedAt: a.updatedAt,
       })),
+      totalCount,
+      page,
+      limit,
+      totalPages,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Internal error";

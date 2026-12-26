@@ -76,8 +76,15 @@ function splitDualDate(field: DemoCardField): { eth: string; greg: string } {
   if (/\b(e\.?c\.?)\b|ዓ\.ም/i.test(raw)) {
     return { eth: raw, greg: "" };
   }
-  // Unmarked single date: preserve verbatim in Greg slot if YYYY-MM-DD / YYYY/MM/DD, else Eth slot
+  // Single YYYY/MM/DD or YYYY/Mon/DD token: distinguish Ethiopian-era year (e.g. 2019/04/15) from Gregorian (e.g. 2026/Dec/24)
+  if (/^\d{4}\/[A-Za-z]{3}\/\d{1,2}$/.test(raw)) {
+    return { eth: "", greg: raw };
+  }
   if (/^\d{4}[-\/]\d{1,2}[-\/]\d{1,2}$/.test(raw)) {
+    const yr = Number.parseInt(raw.slice(0, 4), 10);
+    if (yr <= new Date().getFullYear() - 4) {
+      return { eth: raw, greg: "" };
+    }
     return { eth: "", greg: raw };
   }
   return { eth: raw, greg: "" };
@@ -124,6 +131,7 @@ export function mapDemoCardToEthiopianIdData(demo: DemoCardData): EthiopianIdDat
   const name = splitBilingual(demo.full_name);
   const dob = splitDualDate(demo.date_of_birth);
   const expiry = splitDualDate(demo.date_of_expiry);
+  const issue = splitDualDate(demo.date_of_issue);
   const sex = splitBilingual(demo.gender);
   const nationality = splitBilingual(demo.nationality);
   const region = splitBilingual(demo.region);
@@ -142,8 +150,8 @@ export function mapDemoCardToEthiopianIdData(demo: DemoCardData): EthiopianIdDat
     sexEnglish: sex.english,
     dateOfExpiryEth: expiry.eth,
     dateOfExpiryGreg: expiry.greg,
-    dateOfIssueEth: "",
-    dateOfIssueGreg: "",
+    dateOfIssueEth: issue.eth,
+    dateOfIssueGreg: issue.greg,
 
     fanNumber: formatFanDisplay(fanRaw),
     finNumber: formatFinDisplay(finRaw),
