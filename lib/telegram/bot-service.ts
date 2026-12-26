@@ -158,6 +158,14 @@ function buildInsufficientBalanceMessage(userId: number): string {
   );
 }
 
+function buildInsufficientPdfBalanceMessage(userId: number): string {
+  return (
+    "⚠️ *Insufficient PDF Balance*\n\n" +
+    "Your available PDF generations are used up. To submit a payment receipt, tap *💳 Recharge (Upload Receipt)* first.\n\n" +
+    buildRechargeInstructionsMessage(userId)
+  );
+}
+
 export const MAIN_MENU_KEYBOARD = {
   keyboard: [
     [{ text: "🪪 Print ID Card" }, { text: "💰 Balance" }],
@@ -394,6 +402,13 @@ async function handlePdfExtractionUpload(
       });
     }
     const msg = err instanceof Error ? err.message : "An unexpected error occurred while analyzing the PDF.";
+    if (/PDF entitlement required|PDF points remain/i.test(msg)) {
+      await sendTelegramMessage(chatId, buildInsufficientPdfBalanceMessage(userId), {
+        reply_markup: MAIN_MENU_KEYBOARD,
+      });
+      clearSessionData(userId);
+      return;
+    }
     await sendTelegramPlainMessage(
       chatId,
       `📄 PDF ANALYSIS FAILED\n\n━━━━━━━━━━━━━━━━━━\n\nReason: ${msg}\n\nPlease try again or tap ❌ Cancel to return to the menu.\n\n━━━━━━━━━━━━━━━━━━\nNo ID has been generated.`,
@@ -1167,9 +1182,12 @@ export async function handleTelegramUpdate(update: any) {
     clearSessionData(userId);
     const pdfBalance = await getPdfEntitlementSummary(userId);
     if (pdfBalance.freeTrialsRemaining <= 0 && pdfBalance.pdfCreditsAvailable <= 0) {
+      // Preserve extraction intent for the next attachment so an attempted
+      // generation cannot fall through to the global payment-receipt handler.
+      updateSession(userId, { state: "WAITING_FOR_PDF", chatId });
       await sendTelegramMessage(
         chatId,
-        `⚠️ *Insufficient PDF Balance*\n\nYou have used your free PDF generations and have no PDF credits remaining.\n\n${buildRechargeInstructionsMessage(userId)}`,
+        buildInsufficientPdfBalanceMessage(userId),
         { reply_markup: MAIN_MENU_KEYBOARD }
       );
       return;
@@ -1298,7 +1316,7 @@ export async function handleTelegramUpdate(update: any) {
 
       const completeBalanceMsg = notRegisteredMsg +
         `\n\n📄 *PDF Extraction Balance / የPDF ማውጣት ሂሳብ*\n` +
-      `• *Free PDF generations remaining / ቀሪ ነፃ የPDF ማመንጫዎች:* ${pdfBalance.freeTrialsRemaining}\n` +
+      `• *PDF generations available / ቀሪ የPDF ማመንጫዎች:* ${pdfBalance.totalAvailable}\n` +
       `• *Successful PDF generations / በተሳካ ሁኔታ የተፈጠሩ PDF ሰነዶች:* ${pdfBalance.pdfSuccessfulExtractions}`;
       await sendTelegramMessage(chatId, completeBalanceMsg, {
         reply_markup: MAIN_MENU_KEYBOARD,
@@ -1321,7 +1339,7 @@ export async function handleTelegramUpdate(update: any) {
 
     balanceMsg +=
       `\n📄 *PDF Extraction Balance / የPDF ማውጣት ሂሳብ*\n` +
-      `• *Free PDF generations remaining / ቀሪ ነፃ የPDF ማመንጫዎች:* ${pdfBalance.freeTrialsRemaining}\n` +
+      `• *PDF generations available / ቀሪ የPDF ማመንጫዎች:* ${pdfBalance.totalAvailable}\n` +
       `• *Successful PDF generations / በተሳካ ሁኔታ የተፈጠሩ PDF ሰነዶች:* ${pdfBalance.pdfSuccessfulExtractions}`;
 
     if (remainingVerifications <= 0) {
