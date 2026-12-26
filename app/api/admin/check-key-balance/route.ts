@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isAdminRequest } from "@/lib/admin-auth";
 
 const FAYDA_BASE_URL = "https://otp.affiliate.pro.et/api/v1";
 
 export async function POST(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const body = await req.json().catch(() => null);
     const apiKey = (body?.apiKey || "").trim();

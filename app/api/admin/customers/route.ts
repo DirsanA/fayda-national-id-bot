@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isAdminRequest } from "@/lib/admin-auth";
 import {
   getCustomersCollection,
   createCustomer,
@@ -12,6 +13,7 @@ import {
 
 // GET /api/admin/customers - List all registered customers with their authoritative balance
 export async function GET(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const col = await getCustomersCollection();
     const customers = await col.find({}).sort({ updatedAt: -1 }).toArray();
@@ -23,14 +25,17 @@ export async function GET(req: NextRequest) {
       return {
         telegramUserId: cust.telegramUserId,
         telegramUsername: cust.telegramUsername || null,
-        faydaApiKey: cust.faydaApiKey || null,
-        apiKey: cust.faydaApiKey || null,
         hasApiKey: Boolean(cust.faydaApiKey),
         maskedApiKey: cust.faydaApiKey
           ? `${cust.faydaApiKey.slice(0, 8)}...${cust.faydaApiKey.slice(-4)}`
           : null,
         balance,
         usedCount,
+        pdfCredits: cust.pdfCredits ?? 0,
+        pdfCreditsReserved: cust.pdfCreditsReserved ?? 0,
+        pdfFreeTrialsUsed: cust.pdfFreeTrialsUsed ?? 0,
+        pdfFreeTrialsRevoked: cust.pdfFreeTrialsRevoked ?? 0,
+        pdfSuccessfulExtractions: cust.pdfSuccessfulExtractions ?? 0,
         cardTemplate: cust.cardTemplate || "template1",
         providerLimit: {
           remainingPoints: balance,
@@ -154,6 +159,7 @@ async function getAdminAvailableBalance(): Promise<{
 
 // POST /api/admin/customers - Register or update a customer with authoritative balance
 export async function POST(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const body = await req.json().catch(() => null);
     if (!body || body.telegramUserId === undefined || body.telegramUserId === null) {
@@ -277,8 +283,7 @@ export async function POST(req: NextRequest) {
           telegramUserId: customerResult.telegramUserId,
           telegramUsername: customerResult.telegramUsername,
           balance: customerResult.balance,
-          faydaApiKey: customerResult.faydaApiKey || null,
-          apiKey: customerResult.faydaApiKey || null,
+          hasApiKey: Boolean(customerResult.faydaApiKey),
           cardTemplate: customerResult.cardTemplate || "template1",
         },
       });
@@ -309,6 +314,7 @@ export async function POST(req: NextRequest) {
 
 // PATCH /api/admin/customers - Increase or decrease customer verification allocation
 export async function PATCH(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const body = await req.json().catch(() => null);
     if (!body || !body.telegramUserId || typeof body.adjustment !== "number") {
@@ -389,6 +395,7 @@ export async function PATCH(req: NextRequest) {
 
 // DELETE /api/admin/customers - Remove a customer and return unused balance to admin available pool
 export async function DELETE(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const { searchParams } = new URL(req.url);
     let userIdStr = searchParams.get("telegramUserId");

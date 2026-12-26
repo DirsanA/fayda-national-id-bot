@@ -13,7 +13,17 @@ export interface AnnouncementDocument {
   updatedAt: Date;
 }
 
+let announcementSortIndexPromise: Promise<void> | null = null;
+
 export async function getAnnouncementsCollection(): Promise<Collection<AnnouncementDocument>> {
   const db = await getDb();
-  return db.collection<AnnouncementDocument>("announcements");
+  const col = db.collection<AnnouncementDocument>("announcements");
+  if (!announcementSortIndexPromise) {
+    announcementSortIndexPromise = col.createIndex({ createdAt: -1 }).then(() => undefined).catch((err) => {
+      announcementSortIndexPromise = null;
+      console.warn("[MongoDB] Announcement createdAt index could not be ensured; continuing without it:", err);
+    });
+  }
+  await announcementSortIndexPromise;
+  return col;
 }

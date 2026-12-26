@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isAdminRequest } from "@/lib/admin-auth";
 import { getCustomersCollection } from "@/lib/models/customer";
 
 const BASE_URL = "https://otp.affiliate.pro.et/api/v1";
 
 export async function GET(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const rawKey = (process.env.FAYDA_API_KEY || req.headers.get("x-api-key") || "").trim();
     const apiKey = rawKey.replace(/^FAYDA_API_KEY=/, "").trim();

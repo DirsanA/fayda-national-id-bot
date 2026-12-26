@@ -9,6 +9,11 @@ interface Customer {
   hasApiKey: boolean;
   maskedApiKey?: string;
   balance: number;
+  pdfCredits: number;
+  pdfCreditsReserved?: number;
+  pdfFreeTrialsUsed: number;
+  pdfFreeTrialsRevoked?: number;
+  pdfSuccessfulExtractions: number;
   cardTemplate?: "template1" | "template2" | "template3";
   providerLimit?: {
     remainingPoints: string | number;
@@ -55,7 +60,14 @@ export default function AdminPage() {
   const [adjustInputs, setAdjustInputs] = useState<Record<number, string>>({});
 
   // Active dashboard tab (keeps announcements lazy-loaded for faster initial load)
-  const [activeTab, setActiveTab] = useState<"customers" | "announcements">("customers");
+  const [activeTab, setActiveTab] = useState<"customers" | "announcements" | "pdf">("customers");
+  const [pdfAdjustments, setPdfAdjustments] = useState<Record<number, string>>({});
+  const [pdfTransactions, setPdfTransactions] = useState<any[]>([]);
+  const [pdfHistoryLoading, setPdfHistoryLoading] = useState(false);
+  const [pdfAdjustingId, setPdfAdjustingId] = useState<number | null>(null);
+  const [pdfCustomers, setPdfCustomers] = useState<Customer[]>([]);
+  const [pdfCustomerPage, setPdfCustomerPage] = useState(1);
+  const [pdfCustomerTotalPages, setPdfCustomerTotalPages] = useState(1);
 
   // Announcement states (paginated 3 per page, loaded only when Announcements tab is opened)
   const ANNOUNCEMENTS_PAGE_SIZE = 3;
@@ -86,18 +98,20 @@ export default function AdminPage() {
 
   // Check authentication state on mount
   useEffect(() => {
-    try {
-      const auth = localStorage.getItem("admin_auth");
-      if (auth === "true") {
-        setIsAuthenticated(true);
-      } else {
+    void (async () => {
+      try {
+        const response = await fetch("/api/admin/auth", { cache: "no-store" });
+        const auth = await response.json().catch(() => null);
+        if (auth?.authenticated) setIsAuthenticated(true);
+        else {
+          setIsAuthenticated(false);
+          router.replace("/admin/login");
+        }
+      } catch {
         setIsAuthenticated(false);
         router.replace("/admin/login");
       }
-    } catch {
-      setIsAuthenticated(false);
-      router.replace("/admin/login");
-    }
+    })();
   }, [router]);
 
   // Fetch core admin data only when verified (announcements load lazily when their tab is opened)
@@ -115,9 +129,13 @@ export default function AdminPage() {
     }
   }, [isAuthenticated, activeTab, announcementsLoaded]);
 
-  function handleLogout() {
+  useEffect(() => {
+    if (isAuthenticated === true && activeTab === "pdf") void fetchPdfTransactions();
+  }, [isAuthenticated, activeTab, pdfCustomerPage]);
+
+  async function handleLogout() {
     try {
-      localStorage.removeItem("admin_auth");
+      await fetch("/api/admin/auth", { method: "DELETE" });
     } catch {
       // Ignore
     }
@@ -249,6 +267,50 @@ export default function AdminPage() {
       setError(err.message || "Error loading customers");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function adjustPdfCredit(userId: number, direction: 1 | -1) {
+    const amount = Math.abs(Number(pdfAdjustments[userId]));
+    setSuccessMessage(null);
+    setError(null);
+    if (!Number.isInteger(amount) || amount < 1) {
+      setError("Enter a positive whole number of PDF credits.");
+      return;
+    }
+    setPdfAdjustingId(userId);
+    try {
+      const res = await fetch("/api/admin/pdf-credits", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ telegramUserId: userId, adjustment: amount * direction, requestId: crypto.randomUUID() }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) throw new Error(data?.message || "PDF credit adjustment failed.");
+      setPdfCustomers((prev) => prev.map((c) => c.telegramUserId === userId ? { ...c, pdfCredits: data.pdfCredits, pdfFreeTrialsRevoked: data.pdfFreeTrialsRevoked } : c));
+      setPdfAdjustments((prev) => ({ ...prev, [userId]: "" }));
+      setSuccessMessage(`PDF credits updated for ${userId}. New balance: ${data.pdfCredits}.`);
+      void fetchPdfTransactions();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "PDF credit adjustment failed.");
+    } finally {
+      setPdfAdjustingId(null);
+    }
+  }
+
+  async function fetchPdfTransactions() {
+    setPdfHistoryLoading(true);
+    try {
+      const res = await fetch(`/api/admin/pdf-credits?page=${pdfCustomerPage}`, { cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) throw new Error(data?.message || "Could not load PDF transaction history.");
+      setPdfTransactions(data.transactions || []);
+      setPdfCustomers(data.customers || []);
+      setPdfCustomerTotalPages(data.totalPages || 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load PDF transaction history.");
+    } finally {
+      setPdfHistoryLoading(false);
     }
   }
 
@@ -742,6 +804,15 @@ export default function AdminPage() {
               </span>
             )}
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("pdf")}
+            className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+              activeTab === "pdf" ? "bg-violet-600 text-white shadow-md" : "border border-slate-800 bg-slate-900/70 text-slate-300 hover:bg-slate-800 hover:text-white"
+            }`}
+          >
+            PDF Credits
+          </button>
         </nav>
 
         {activeTab === "customers" && (
@@ -1198,6 +1269,56 @@ export default function AdminPage() {
             )}
           </div>
         </section>
+        )}
+
+        {activeTab === "pdf" && (
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:p-6 shadow-xl">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Separate PDF Credits</h2>
+                <p className="text-xs text-slate-400">Two free successful generations per customer. PDF credits are separate from OTP verification balance.</p>
+              </div>
+              <button type="button" onClick={() => void fetchPdfTransactions()} disabled={pdfHistoryLoading} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 disabled:opacity-50">
+                {pdfHistoryLoading ? "Loading..." : "Refresh history"}
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[760px] text-left text-sm text-slate-300">
+                <thead className="border-b border-slate-800 text-xs uppercase text-slate-400">
+                  <tr><th className="p-3">Telegram user</th><th className="p-3">PDF credits</th><th className="p-3">Adjust credits</th></tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {pdfCustomers.map((customer) => (
+                    <tr key={customer.telegramUserId}>
+                      <td className="p-3">{customer.telegramUsername ? `@${customer.telegramUsername}` : customer.telegramUserId}<div className="text-xs text-slate-500">{customer.telegramUserId}</div></td>
+                      <td className="p-3 font-semibold text-violet-300">{Math.max(0, (customer.pdfCredits ?? 0) - (customer.pdfCreditsReserved ?? 0))} available</td>
+                      <td className="p-3">
+                        <div className="flex items-center gap-2">
+                          <input type="number" min="1" step="1" aria-label={`PDF credit adjustment for ${customer.telegramUserId}`} value={pdfAdjustments[customer.telegramUserId] ?? ""} onChange={(event) => setPdfAdjustments((prev) => ({ ...prev, [customer.telegramUserId]: event.target.value }))} className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white" />
+                          <button type="button" disabled={pdfAdjustingId === customer.telegramUserId} onClick={() => void adjustPdfCredit(customer.telegramUserId, 1)} className="rounded bg-violet-700 px-2.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50">{pdfAdjustingId === customer.telegramUserId ? "Saving..." : "Add"}</button>
+                          <button type="button" disabled={pdfAdjustingId === customer.telegramUserId} onClick={() => void adjustPdfCredit(customer.telegramUserId, -1)} className="rounded border border-rose-700 px-2.5 py-1.5 text-xs font-semibold text-rose-300 disabled:opacity-50">Deduct</button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="mt-3 flex items-center justify-end gap-3 text-xs text-slate-400">
+              <button type="button" disabled={pdfCustomerPage <= 1 || pdfHistoryLoading} onClick={() => { setPdfCustomerPage((page) => page - 1); }} className="rounded border border-slate-700 px-3 py-1.5 disabled:opacity-40">Previous</button>
+              <span>Page {pdfCustomerPage} of {pdfCustomerTotalPages}</span>
+              <button type="button" disabled={pdfCustomerPage >= pdfCustomerTotalPages || pdfHistoryLoading} onClick={() => { setPdfCustomerPage((page) => page + 1); }} className="rounded border border-slate-700 px-3 py-1.5 disabled:opacity-40">Next</button>
+            </div>
+            <h3 className="mb-2 mt-8 text-sm font-semibold text-white">Recent PDF credit transactions</h3>
+            <div className="max-h-80 overflow-auto rounded-lg border border-slate-800">
+              {pdfTransactions.length === 0 ? <p className="p-4 text-sm text-slate-500">No PDF transactions recorded yet.</p> : pdfTransactions.map((tx) => (
+                <div key={tx.requestId} className="flex flex-wrap justify-between gap-2 border-b border-slate-800 p-3 text-xs last:border-0">
+                  <span className="text-slate-300">{tx.telegramUserId} · {tx.creditType} · {tx.status}</span>
+                  <span className="text-slate-500">{tx.adjustment ? `${tx.adjustment > 0 ? "+" : ""}${tx.adjustment} credits · ` : ""}{new Date(tx.completedAt || tx.createdAt).toLocaleString()}</span>
+                </div>
+              ))}
+            </div>
+          </section>
         )}
 
         {/* Customers Section */}

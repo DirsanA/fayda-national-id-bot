@@ -23,6 +23,8 @@ import {
   upsertCustomer,
   updateCustomerCardTemplate,
 } from "@/lib/models/customer";
+import { getPdfEntitlementSummary } from "@/lib/models/pdf-credits";
+import { claimPdfProcessing, finalizePdfEntitlement, reservePdfEntitlement } from "@/lib/models/pdf-credits";
 import {
   downloadTelegramDocumentToBuffer,
   extractPdfDocument,
@@ -193,7 +195,7 @@ function buildInsufficientBalanceMessage(userId: number): string {
 export const MAIN_MENU_KEYBOARD = {
   keyboard: [
     [{ text: "🪪 Print ID Card" }, { text: "💰 Balance" }],
-    [{ text: "📄 Extract Information from PDF" }],
+    [{ text: "Upload the document" }],
     [{ text: "🎨 Card Template" }, { text: "💳 Recharge (Upload Receipt)" }],
     [{ text: "❓ Help" }, { text: "❌ Cancel" }],
   ],
@@ -308,11 +310,12 @@ async function sendTelegramPlainMessage(
   }
 }
 
-// Isolated Phase 1 PDF Extraction handler (never forwards PDFs to admin and never generates an ID)
+// Generate the customer's selected card template directly from an uploaded PDF.
 async function handlePdfExtractionUpload(
   message: any,
   userId: number,
-  chatId: number
+  chatId: number,
+  updateId?: number
 ) {
   const doc = message.document;
   if (!doc) {
@@ -351,6 +354,11 @@ async function handlePdfExtractionUpload(
     return;
   }
 
+  const telegramUpdateId = String(updateId ?? `${message.message_id ?? Date.now()}-${doc.file_unique_id || doc.file_id}`);
+  const requestId = `telegram-pdf:${userId}:${telegramUpdateId}`;
+  let reservationHeld = false;
+  let deliveryConfirmed = false;
+
   updateSession(userId, { state: "PROCESSING_PDF", chatId });
   await sendTelegramAction(chatId, "typing");
   await sendTelegramPlainMessage(
@@ -363,6 +371,20 @@ async function handlePdfExtractionUpload(
   }, 4500);
 
   try {
+    const reservation = await reservePdfEntitlement({
+      requestId,
+      telegramUserId: userId,
+      telegramUpdateId,
+      telegramFileId: String(doc.file_unique_id || doc.file_id || "unknown"),
+    });
+    if (reservation.status !== "reserved") {
+      await sendTelegramPlainMessage(chatId, "This PDF request was already completed. Upload a new PDF to start another generation.", { reply_markup: MAIN_MENU_KEYBOARD });
+      clearSessionData(userId);
+      return;
+    }
+    reservationHeld = true;
+    if (!(await claimPdfProcessing(requestId))) return;
+
     const token = getBotToken();
     const pdfBuffer = await downloadTelegramDocumentToBuffer(
       doc.file_id,
@@ -381,8 +403,9 @@ async function handlePdfExtractionUpload(
     });
 
     if (!result.success) {
-      const reportText = formatTelegramReport(result);
-      await sendTelegramPlainMessage(chatId, reportText, { reply_markup: MAIN_MENU_KEYBOARD });
+      await finalizePdfEntitlement(requestId, false, result.error?.message || "PDF extraction failed");
+      reservationHeld = false;
+      await sendTelegramPlainMessage(chatId, "Could not generate the card from this PDF. Your PDF entitlement was restored. Please try again.", { reply_markup: MAIN_MENU_KEYBOARD });
       clearSessionData(userId);
       return;
     }
@@ -392,58 +415,18 @@ async function handlePdfExtractionUpload(
       photoBuffer: demoData.photoBuffer,
       qrBuffer: demoData.qrBuffer,
     });
-    updateSession(userId, {
-      state: "REVIEWING_PDF_CARD",
-      chatId,
-      pendingDemoCard: stripDemoCardBuffers(demoData),
-      editingDemoField: undefined,
-    });
-
-    const conflicts = getConflictingDemoFields(demoData);
-    const reportText = formatTelegramReport(result);
-    const chunks = splitReportForTelegram(reportText);
-
-    if (conflicts.length > 0) {
-      // Never silently choose between conflicting values: let user review/correct first
-      for (let i = 0; i < chunks.length; i++) {
-        await sendTelegramPlainMessage(chatId, chunks[i]);
-      }
-      await sendTelegramPlainMessage(
-        chatId,
-        "⚠️ Conflicting values were detected above. Please choose an action before rendering the SAMPLE / DEMO card:",
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: "✏️ Correct a Field", callback_data: "demo_card:edit" }],
-              [{ text: "✅ Render Demo Card Anyway", callback_data: "demo_card:render" }],
-              [{ text: "❌ Cancel & Clear Data", callback_data: "demo_card:cancel" }],
-            ],
-          },
-        }
-      );
-      return;
-    }
-
-    // No conflicts: render and send the SAMPLE / DEMO card preview immediately
-    await renderAndSendDemoCard(userId, chatId, demoData);
-    for (let i = 0; i < chunks.length; i++) {
-      await sendTelegramPlainMessage(chatId, chunks[i]);
-    }
-    await sendTelegramPlainMessage(
-      chatId,
-      "Choose your next action for the extracted PDF data:",
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "🪪 Generate with My Template", callback_data: "demo_card:to_template" }],
-            [{ text: "✏️ Correct a Field", callback_data: "demo_card:edit" }],
-            [{ text: "✅ Done / Clear Data", callback_data: "demo_card:cancel" }],
-          ],
-        },
-      }
-    );
+    const delivered = await renderAndSendTemplateCardFromPdf(userId, chatId, demoData);
+    deliveryConfirmed = delivered;
+    await finalizePdfEntitlement(requestId, delivered, delivered ? undefined : "Card rendering or Telegram delivery failed");
+    reservationHeld = false;
+    clearSessionData(userId);
   } catch (err) {
     console.error(`[PDF Extractor] Error for user ${userId}:`, err);
+    if (reservationHeld) {
+      await finalizePdfEntitlement(requestId, deliveryConfirmed, err instanceof Error ? err.message : "PDF generation failed").catch((finalizeErr) => {
+        console.error(`[PDF Credit] Failed to release reservation ${requestId}:`, finalizeErr);
+      });
+    }
     const msg = err instanceof Error ? err.message : "An unexpected error occurred while analyzing the PDF.";
     await sendTelegramPlainMessage(
       chatId,
@@ -525,7 +508,7 @@ async function renderAndSendTemplateCardFromPdf(
   userId: number,
   chatId: number,
   demoData: DemoCardData
-) {
+): Promise<boolean> {
   await sendTelegramAction(chatId, "upload_document");
   try {
     const customerRecord = await findCustomerByTelegramId(userId).catch(() => null);
@@ -548,7 +531,7 @@ async function renderAndSendTemplateCardFromPdf(
       chatId,
       combinedBuf,
       `fayda-pdf-card-${safeFin}.png`,
-      `🪪 *Card Generated from PDF* (Template: ${selectedTemplate.toUpperCase()})\n👤 *${idData.fullNameEnglish || idData.fullNameAmharic || "Unknown"}*`
+      `🪪 *Card generated successfully!*\nTemplate: ${selectedTemplate.toUpperCase()}\nThank you.`
     );
 
     if (!docRes?.ok) {
@@ -556,13 +539,17 @@ async function renderAndSendTemplateCardFromPdf(
         chatId,
         "⚠️ Card rendered, but uploading the image to Telegram failed. Please try again."
       );
+      return false;
     }
+    await sendTelegramPlainMessage(chatId, "Successfully generated. Thank you!", { reply_markup: MAIN_MENU_KEYBOARD });
+    return true;
   } catch (err) {
     console.error(`[PDF->Template] Render error for user ${userId}:`, err);
     await sendTelegramPlainMessage(
       chatId,
       "⚠️ Could not generate the card using your selected template. Please verify the extracted fields and try again."
     );
+    return false;
   }
 }
 
@@ -1142,7 +1129,7 @@ export async function handleTelegramUpdate(update: any) {
   }
 
   if (currentSession.state === "WAITING_FOR_PDF" && (message.document || message.photo)) {
-    await handlePdfExtractionUpload(message, userId, chatId);
+    await handlePdfExtractionUpload(message, userId, chatId, update.update_id);
     return;
   }
 
@@ -1203,16 +1190,26 @@ export async function handleTelegramUpdate(update: any) {
 
   // Handle PDF Information Extraction Menu Command (Phase 1 only)
   const isExtractPdfCmd =
+    text === "Upload the document" ||
     text === "📄 Extract Information from PDF" ||
     text === "/extract" ||
     text === "/extractpdf";
 
   if (isExtractPdfCmd) {
     clearSessionData(userId);
+    const pdfBalance = await getPdfEntitlementSummary(userId);
+    if (pdfBalance.freeTrialsRemaining <= 0 && pdfBalance.pdfCreditsAvailable <= 0) {
+      await sendTelegramMessage(
+        chatId,
+        `⚠️ *Insufficient PDF Balance*\n\nYou have used your free PDF generations and have no PDF credits remaining.\n\n${buildRechargeInstructionsMessage(userId)}`,
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
+      return;
+    }
     updateSession(userId, { state: "WAITING_FOR_PDF", chatId });
     await sendTelegramPlainMessage(
       chatId,
-      "📄 Extract Information from PDF\n\nPlease upload the PDF document you want to analyze (max 15 MB, up to 20 pages).\n\n• Supports English and Amharic documents\n• Automatically runs OCR on scanned pages\n• Your PDF is processed securely and deleted after analysis\n• No ID will be generated\n\nTap ❌ Cancel anytime to stop.",
+      "Upload the document",
       { reply_markup: MAIN_MENU_KEYBOARD }
     );
     return;
@@ -1317,6 +1314,7 @@ export async function handleTelegramUpdate(update: any) {
   ) {
     // Immediately fetch customer's authoritative record (<5ms with cache)
     const customer = await findCustomerByTelegramId(userId).catch(() => null);
+    const pdfBalance = await getPdfEntitlementSummary(userId);
 
     // If the customer has no registered account, display a clear message asking them to contact the admin
     if (!customer) {
@@ -1330,7 +1328,12 @@ export async function handleTelegramUpdate(update: any) {
         `🆔 *Your Telegram User ID:* \`${userId}\`\n\n` +
         `_Once registered by the administrator, your assigned verification balance will appear here._`;
 
-      await sendTelegramMessage(chatId, notRegisteredMsg, {
+      const completeBalanceMsg = notRegisteredMsg +
+        `\n\n📄 *PDF Extraction Balance*\n` +
+        `• Free generations remaining: *${pdfBalance.freeTrialsRemaining} / 2*\n` +
+        `• PDF credits available: *${pdfBalance.pdfCreditsAvailable}*\n` +
+        `• Successful PDF generations: *${pdfBalance.pdfSuccessfulExtractions}*`;
+      await sendTelegramMessage(chatId, completeBalanceMsg, {
         reply_markup: MAIN_MENU_KEYBOARD,
       });
       return;
@@ -1348,6 +1351,12 @@ export async function handleTelegramUpdate(update: any) {
       `• *Remaining balance:* ${remainingVerifications} verifications\n` +
       `• *Used verifications:* ${usedVerifications}\n` +
       `• *Account:* ${accountLabel}\n`;
+
+    balanceMsg +=
+      `\n📄 *PDF Extraction Balance*\n` +
+      `• *Free generations remaining:* ${pdfBalance.freeTrialsRemaining} / 2\n` +
+      `• *PDF credits available:* ${pdfBalance.pdfCreditsAvailable}\n` +
+      `• *Successful PDF generations:* ${pdfBalance.pdfSuccessfulExtractions}\n`;
 
     if (remainingVerifications <= 0) {
       balanceMsg +=

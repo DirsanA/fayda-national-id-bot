@@ -8,11 +8,33 @@ export interface CustomerDocument {
   balance: number; // Admin-managed verification quota
   usedCount?: number; // Total verifications consumed
   cardTemplate?: "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
+  pdfFreeTrialsUsed?: number;
+  pdfFreeTrialsRevoked?: number;
+  pdfFreeTrialsReserved?: number;
+  pdfCredits?: number;
+  pdfCreditsReserved?: number;
+  pdfSuccessfulExtractions?: number;
+  pdfReservations?: Array<{ requestId: string; creditType: "free_trial" | "pdf_credit"; reservedAt: Date; telegramUpdateId?: string; telegramFileId?: string }>;
+  pdfFinalizedRequestIds?: string[];
+  pdfReleasedRequestIds?: string[];
+  pdfAdminAdjustmentIds?: string[];
+  pdfAdminAdjustmentRecords?: Array<{ requestId: string; adjustment: number; freeTrialAdjustment: number }>;
   createdAt: Date;
   updatedAt: Date;
 }
 
 let indexEnsuredPromise: Promise<void> | null = null;
+let customerSortIndexPromise: Promise<void> | null = null;
+
+async function ensureCustomerSortIndex(col: Collection<CustomerDocument>) {
+  if (!customerSortIndexPromise) {
+    customerSortIndexPromise = col.createIndex({ updatedAt: -1 }).then(() => undefined).catch((err) => {
+      customerSortIndexPromise = null;
+      console.warn("[MongoDB] Customer updatedAt index could not be ensured; continuing without it:", err);
+    });
+  }
+  await customerSortIndexPromise;
+}
 
 /**
  * Safely inspects the customers collection and creates a unique index on
@@ -85,6 +107,7 @@ export async function getCustomersCollection(): Promise<Collection<CustomerDocum
     indexEnsuredPromise = ensureCustomerIndexes(col);
   }
   await indexEnsuredPromise;
+  await ensureCustomerSortIndex(col);
 
   return col;
 }

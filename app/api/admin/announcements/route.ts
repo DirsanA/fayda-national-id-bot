@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isAdminRequest } from "@/lib/admin-auth";
 import { ObjectId } from "mongodb";
 import { getAnnouncementsCollection, AnnouncementDocument } from "@/lib/models/announcement";
 import { getCustomersCollection } from "@/lib/models/customer";
@@ -32,6 +33,7 @@ async function broadcastAnnouncement(title: string, message: string): Promise<{ 
 
 // GET /api/admin/announcements - list announcements (supports optional ?page=1&limit=3 pagination)
 export async function GET(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const col = await getAnnouncementsCollection();
     const { searchParams } = new URL(req.url);
@@ -89,6 +91,7 @@ export async function GET(req: NextRequest) {
 
 // POST /api/admin/announcements - create (draft or published) or publish
 export async function POST(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const body = await req.json();
     const { title, message, publishNow } = body;
@@ -138,6 +141,7 @@ export async function POST(req: NextRequest) {
 
 // PUT /api/admin/announcements - edit announcement or publish an existing one
 export async function PUT(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const body = await req.json();
     const { id, title, message, publishNow } = body;
@@ -203,6 +207,7 @@ export async function PUT(req: NextRequest) {
 
 // DELETE /api/admin/announcements?id=... - delete an announcement
 export async function DELETE(req: NextRequest) {
+  if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const { searchParams } = new URL(req.url);
     const id = searchParams.get("id");

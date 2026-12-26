@@ -13,32 +13,35 @@ export default function AdminLoginPage() {
 
   // If already logged in, redirect straight to dashboard
   useEffect(() => {
-    try {
-      const auth = localStorage.getItem("admin_auth");
-      if (auth === "true") {
-        router.replace("/admin");
-        return;
+    void (async () => {
+      try {
+        const response = await fetch("/api/admin/auth", { cache: "no-store" });
+        const auth = await response.json().catch(() => null);
+        if (auth?.authenticated) {
+          router.replace("/admin");
+          return;
+        }
+      } catch {
+        // The login form remains available if the auth endpoint is offline.
       }
-    } catch {
-      // Ignore localStorage errors (e.g. private mode)
-    }
-    setCheckingAuth(false);
+      setCheckingAuth(false);
+    })();
   }, [router]);
 
-  function handleLogin(e: React.FormEvent) {
+  async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-
-    // Simple hardcoded credential validation
-    if (username === "danuhd" && password === "danuhd") {
-      try {
-        localStorage.setItem("admin_auth", "true");
-      } catch {
-        // Fallback if localStorage is disabled
-      }
+    try {
+      const response = await fetch("/api/admin/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.success) throw new Error(result?.message || "Invalid username or password.");
       router.push("/admin");
-    } else {
-      setError("Invalid username or password.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Admin login failed.");
     }
   }
 
