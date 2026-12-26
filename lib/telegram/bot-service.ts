@@ -1,3 +1,4 @@
+import { setDefaultResultOrder } from "node:dns";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { mapFaydaJsonResponseToIdData } from "@/lib/fayda-mapper";
 import {
@@ -43,6 +44,11 @@ import {
 
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 const FAYDA_BASE_URL = "https://otp.affiliate.pro.et/api/v1";
+
+// Prefer IPv4 on Windows because some local networks resolve Fayda to an unreachable IPv6 route.
+if (process.platform === "win32") {
+  setDefaultResultOrder("ipv4first");
+}
 
 function getBotToken(): string {
   const token = process.env.TELEGRAM_BOT_TOKEN || "";
@@ -727,7 +733,9 @@ async function requestFaydaOtp(fanNumber: string, apiKey?: string) {
 
   const data = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(data?.message || `Fayda API error (status ${res.status})`);
+    const message = data?.message || `Fayda API error (status ${res.status})`;
+    console.error(`[Fayda send-otp] HTTP ${res.status}: ${message}`);
+    throw new Error(message);
   }
   return data;
 }
@@ -1522,7 +1530,14 @@ export async function handleTelegramUpdate(update: any) {
           );
         } catch (err) {
           updateSession(userId, { state: "WAITING_FOR_FAN", activeRequestId: undefined });
-          const errMsg = err instanceof Error ? err.message : "Error contacting Fayda server";
+          const networkFailure = err instanceof TypeError && /fetch failed/i.test(err.message);
+          if (networkFailure) {
+            const causeCode = (err as TypeError & { cause?: { code?: string } }).cause?.code;
+            console.error("[Fayda send-otp] Network request failed:", causeCode || err.message);
+          }
+          const errMsg = networkFailure
+            ? "Could not get a response from Fayda. The OTP request may still have gone through; check your phone before trying again."
+            : err instanceof Error ? err.message : "Error contacting Fayda server";
           await sendTelegramMessage(
             chatId,
             `❌ *Error Requesting OTP:*\n${errMsg}\n\nPlease check your FAN number and try again, or tap *❌ Cancel* to stop.`

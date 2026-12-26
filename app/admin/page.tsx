@@ -65,8 +65,7 @@ export default function AdminPage() {
   // Active dashboard tab (keeps announcements lazy-loaded for faster initial load)
   const [activeTab, setActiveTab] = useState<"customers" | "announcements" | "pdf">("customers");
   const [pdfAdjustments, setPdfAdjustments] = useState<Record<number, string>>({});
-  const [pdfTransactions, setPdfTransactions] = useState<any[]>([]);
-  const [pdfHistoryLoading, setPdfHistoryLoading] = useState(false);
+  const [pdfCustomersLoading, setPdfCustomersLoading] = useState(false);
   const [pdfAdjustingId, setPdfAdjustingId] = useState<number | null>(null);
   const [pdfCustomers, setPdfCustomers] = useState<Customer[]>([]);
   const [pdfCustomerPage, setPdfCustomerPage] = useState(1);
@@ -133,7 +132,7 @@ export default function AdminPage() {
   }, [isAuthenticated, activeTab, announcementsLoaded]);
 
   useEffect(() => {
-    if (isAuthenticated === true && activeTab === "pdf") void fetchPdfTransactions();
+    if (isAuthenticated === true && activeTab === "pdf") void fetchPdfCustomers();
   }, [isAuthenticated, activeTab, pdfCustomerPage]);
 
   async function handleLogout() {
@@ -302,7 +301,7 @@ export default function AdminPage() {
       } : c));
       setPdfAdjustments((prev) => ({ ...prev, [userId]: "" }));
       setSuccessMessage(`PDF generations updated for ${userId}. Available: ${data.totalAvailable}.`);
-      void fetchPdfTransactions();
+      void fetchPdfCustomers();
     } catch (err) {
       setError(err instanceof Error ? err.message : "PDF credit adjustment failed.");
     } finally {
@@ -310,19 +309,18 @@ export default function AdminPage() {
     }
   }
 
-  async function fetchPdfTransactions() {
-    setPdfHistoryLoading(true);
+  async function fetchPdfCustomers() {
+    setPdfCustomersLoading(true);
     try {
       const res = await fetch(`/api/admin/pdf-credits?page=${pdfCustomerPage}`, { cache: "no-store" });
       const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.success) throw new Error(data?.message || "Could not load PDF transaction history.");
-      setPdfTransactions(data.transactions || []);
+      if (!res.ok || !data?.success) throw new Error(data?.message || "Could not load PDF customer balances.");
       setPdfCustomers(data.customers || []);
       setPdfCustomerTotalPages(data.totalPages || 1);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load PDF transaction history.");
+      setError(err instanceof Error ? err.message : "Could not load PDF customer balances.");
     } finally {
-      setPdfHistoryLoading(false);
+      setPdfCustomersLoading(false);
     }
   }
 
@@ -1290,8 +1288,8 @@ export default function AdminPage() {
                 <h2 className="text-lg font-semibold text-white">Separate PDF Credits</h2>
                 <p className="text-xs text-slate-400">Each customer starts with two free successful generations. Paid PDF credits stay separate from OTP balance.</p>
               </div>
-              <button type="button" onClick={() => void fetchPdfTransactions()} disabled={pdfHistoryLoading} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 disabled:opacity-50">
-                {pdfHistoryLoading ? "Loading..." : "Refresh history"}
+              <button type="button" onClick={() => void fetchPdfCustomers()} disabled={pdfCustomersLoading} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 disabled:opacity-50">
+                {pdfCustomersLoading ? "Loading..." : "Refresh balances"}
               </button>
             </div>
             <div className="overflow-x-auto">
@@ -1300,7 +1298,15 @@ export default function AdminPage() {
                   <tr><th className="p-3">Telegram user</th><th className="p-3">PDF generations available</th><th className="p-3">Adjust PDF points</th></tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
-                  {pdfCustomers.map((customer) => (
+                  {pdfCustomersLoading ? Array.from({ length: 6 }, (_, index) => (
+                    <tr key={`pdf-customer-skeleton-${index}`} className="animate-pulse">
+                      <td className="p-3"><div className="h-4 w-28 rounded bg-slate-800" /><div className="mt-2 h-3 w-20 rounded bg-slate-800/70" /></td>
+                      <td className="p-3"><div className="h-4 w-24 rounded bg-slate-800" /><div className="mt-2 h-3 w-32 rounded bg-slate-800/70" /></td>
+                      <td className="p-3"><div className="flex items-center gap-2"><div className="h-8 w-20 rounded bg-slate-800" /><div className="h-7 w-12 rounded bg-slate-800" /><div className="h-7 w-14 rounded bg-slate-800" /><div className="h-7 w-20 rounded bg-slate-800" /></div></td>
+                    </tr>
+                  )) : pdfCustomers.length === 0 ? (
+                    <tr><td colSpan={3} className="p-4 text-center text-sm text-slate-500">No PDF customers found.</td></tr>
+                  ) : pdfCustomers.map((customer) => (
                     <tr key={customer.telegramUserId}>
                       <td className="p-3">{customer.telegramUsername ? `@${customer.telegramUsername}` : customer.telegramUserId}<div className="text-xs text-slate-500">{customer.telegramUserId}</div></td>
                       <td className="p-3 font-semibold text-violet-300">
@@ -1323,18 +1329,9 @@ export default function AdminPage() {
               </table>
             </div>
             <div className="mt-3 flex items-center justify-end gap-3 text-xs text-slate-400">
-              <button type="button" disabled={pdfCustomerPage <= 1 || pdfHistoryLoading} onClick={() => { setPdfCustomerPage((page) => page - 1); }} className="rounded border border-slate-700 px-3 py-1.5 disabled:opacity-40">Previous</button>
+              <button type="button" disabled={pdfCustomerPage <= 1 || pdfCustomersLoading} onClick={() => { setPdfCustomerPage((page) => page - 1); }} className="rounded border border-slate-700 px-3 py-1.5 disabled:opacity-40">Previous</button>
               <span>Page {pdfCustomerPage} of {pdfCustomerTotalPages}</span>
-              <button type="button" disabled={pdfCustomerPage >= pdfCustomerTotalPages || pdfHistoryLoading} onClick={() => { setPdfCustomerPage((page) => page + 1); }} className="rounded border border-slate-700 px-3 py-1.5 disabled:opacity-40">Next</button>
-            </div>
-            <h3 className="mb-2 mt-8 text-sm font-semibold text-white">Recent PDF credit transactions</h3>
-            <div className="max-h-80 overflow-auto rounded-lg border border-slate-800">
-              {pdfTransactions.length === 0 ? <p className="p-4 text-sm text-slate-500">No PDF transactions recorded yet.</p> : pdfTransactions.map((tx) => (
-                <div key={tx.requestId} className="flex flex-wrap justify-between gap-2 border-b border-slate-800 p-3 text-xs last:border-0">
-                  <span className="text-slate-300">{tx.telegramUserId} · {tx.creditType} · {tx.status}</span>
-                  <span className="text-slate-500">{tx.adjustment ? `${tx.adjustment > 0 ? "+" : ""}${tx.adjustment} credits · ` : ""}{new Date(tx.completedAt || tx.createdAt).toLocaleString()}</span>
-                </div>
-              ))}
+              <button type="button" disabled={pdfCustomerPage >= pdfCustomerTotalPages || pdfCustomersLoading} onClick={() => { setPdfCustomerPage((page) => page + 1); }} className="rounded border border-slate-700 px-3 py-1.5 disabled:opacity-40">Next</button>
             </div>
           </section>
         )}

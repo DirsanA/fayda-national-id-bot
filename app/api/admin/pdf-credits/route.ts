@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
 import { isAdminRequest } from "@/lib/admin-auth";
-import { adjustPdfCredits, getPdfEntitlementSummary, initializeLegacyPdfTrialAllowances, listPdfTransactions } from "@/lib/models/pdf-credits";
+import { adjustPdfCredits, getPdfEntitlementSummary, initializeLegacyPdfTrialAllowances } from "@/lib/models/pdf-credits";
 import { findCustomerByTelegramId, getCustomersCollection } from "@/lib/models/customer";
 
 export async function GET(req: NextRequest) {
@@ -16,7 +16,7 @@ export async function GET(req: NextRequest) {
     const page = Math.max(1, Number.parseInt(req.nextUrl.searchParams.get("page") || "1", 10) || 1);
     const limit = telegramUserId === undefined ? 6 : 1;
     const customerCol = await getCustomersCollection();
-    const [customerRows, totalCustomers, transactions] = await Promise.all([
+    const [customerRows, totalCustomers] = await Promise.all([
       customerCol.find(telegramUserId === undefined ? {} : { telegramUserId }, {
         projection: {
           telegramUserId: 1,
@@ -31,15 +31,14 @@ export async function GET(req: NextRequest) {
         },
       }).sort({ updatedAt: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
       customerCol.countDocuments(telegramUserId === undefined ? {} : { telegramUserId }),
-      listPdfTransactions(telegramUserId),
     ]);
     const customers = customerRows.map((customer) => ({
       ...customer,
       pdfTotalAvailable: Math.max(0, (customer.pdfFreeTrialsGranted ?? 2) - (customer.pdfFreeTrialsUsed ?? 0) - (customer.pdfFreeTrialsReserved ?? 0) - (customer.pdfFreeTrialsRevoked ?? 0)) + Math.max(0, (customer.pdfCredits ?? 0) - (customer.pdfCreditsReserved ?? 0)),
     }));
-    return NextResponse.json({ success: true, customers, totalCustomers, page, pageSize: limit, totalPages: Math.max(1, Math.ceil(totalCustomers / limit)), transactions });
+    return NextResponse.json({ success: true, customers, totalCustomers, page, pageSize: limit, totalPages: Math.max(1, Math.ceil(totalCustomers / limit)) });
   } catch {
-    return NextResponse.json({ success: false, message: "Could not load PDF credit history." }, { status: 500 });
+    return NextResponse.json({ success: false, message: "Could not load PDF customer balances." }, { status: 500 });
   }
 }
 

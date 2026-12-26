@@ -478,9 +478,3 @@ export async function adjustPdfCredits(args: {
   invalidateCustomerCache(args.telegramUserId);
   return txCol.findOne({ requestId: args.requestId });
 }
-
-export async function listPdfTransactions(telegramUserId?: number, limit = 100) {
-  const col = await transactions();
-  const query: Document = telegramUserId === undefined ? {} : { telegramUserId };
-  return col.find(query).sort({ createdAt: -1 }).limit(Math.max(1, Math.min(200, limit))).toArray();
-}
