@@ -8,6 +8,7 @@ export interface CustomerDocument {
   balance: number; // Admin-managed verification quota
   usedCount?: number; // Total verifications consumed
   cardTemplate?: "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
+  pdfFreeTrialsGranted?: number;
   pdfFreeTrialsUsed?: number;
   pdfFreeTrialsRevoked?: number;
   pdfFreeTrialsReserved?: number;
@@ -152,6 +153,13 @@ export async function createCustomer(
     faydaApiKey: data.faydaApiKey || undefined,
     balance: Math.max(0, typeof data.balance === "number" ? data.balance : 0),
     usedCount: 0,
+    pdfFreeTrialsGranted: 2,
+    pdfFreeTrialsUsed: 0,
+    pdfFreeTrialsRevoked: 0,
+    pdfFreeTrialsReserved: 0,
+    pdfCredits: 0,
+    pdfCreditsReserved: 0,
+    pdfSuccessfulExtractions: 0,
     cardTemplate: data.cardTemplate || "template1",
     createdAt: now,
     updatedAt: now,
@@ -209,6 +217,13 @@ export async function upsertCustomer(
   const setOnInsertData: any = {
     telegramUserId,
     createdAt: now,
+    pdfFreeTrialsGranted: 2,
+    pdfFreeTrialsUsed: 0,
+    pdfFreeTrialsRevoked: 0,
+    pdfFreeTrialsReserved: 0,
+    pdfCredits: 0,
+    pdfCreditsReserved: 0,
+    pdfSuccessfulExtractions: 0,
   };
 
   // Only initialize balance on insert if it is not explicitly provided in $set

@@ -21,11 +21,13 @@ export interface PdfTransactionDocument {
   adminId?: string;
   freeTrialAdjustment?: number;
   paidCreditAdjustment?: number;
+  targetBalance?: number;
 }
 
 type ReservationResult = { status: "reserved"; creditType: PdfCreditType } | { status: "succeeded" | "failed" | "refunded" };
 
 let indexPromise: Promise<void> | null = null;
+let legacyAllowanceMigration: Promise<number> | null = null;
 async function transactions(): Promise<Collection<PdfTransactionDocument>> {
   const db = await getDb();
   const col = db.collection<PdfTransactionDocument>("pdf_transactions");
@@ -74,6 +76,7 @@ async function ensurePdfCustomer(telegramUserId: number) {
         cardTemplate: "template1",
         createdAt: now,
         ...historyDefaults,
+        pdfFreeTrialsGranted: 2,
       },
       $set: { updatedAt: now },
     },
@@ -85,6 +88,7 @@ async function ensurePdfCustomer(telegramUserId: number) {
     [
       { $set: {
         pdfFreeTrialsUsed: { $ifNull: ["$pdfFreeTrialsUsed", 0] },
+        pdfFreeTrialsGranted: { $ifNull: ["$pdfFreeTrialsGranted", 2] },
         pdfFreeTrialsReserved: { $ifNull: ["$pdfFreeTrialsReserved", 0] },
         pdfFreeTrialsRevoked: { $ifNull: ["$pdfFreeTrialsRevoked", 0] },
         pdfCredits: { $ifNull: ["$pdfCredits", 0] },
@@ -102,17 +106,47 @@ async function ensurePdfCustomer(telegramUserId: number) {
   return col;
 }
 
+/** One-time, idempotent initialization for customers created before PDF grants were stored. */
+export async function initializeLegacyPdfTrialAllowances() {
+  if (!legacyAllowanceMigration) {
+    legacyAllowanceMigration = (async () => {
+      const col = await getCustomersCollection();
+      const result = await col.updateMany(
+        { $or: [{ pdfFreeTrialsGranted: { $exists: false } }, { pdfFreeTrialsGranted: { $type: 10 } }] } as any,
+        [{ $set: {
+          pdfFreeTrialsGranted: 2,
+          pdfFreeTrialsUsed: { $ifNull: ["$pdfFreeTrialsUsed", 0] },
+          pdfFreeTrialsReserved: { $ifNull: ["$pdfFreeTrialsReserved", 0] },
+          pdfFreeTrialsRevoked: { $ifNull: ["$pdfFreeTrialsRevoked", 0] },
+          pdfCredits: { $ifNull: ["$pdfCredits", 0] },
+          pdfCreditsReserved: { $ifNull: ["$pdfCreditsReserved", 0] },
+          pdfSuccessfulExtractions: { $ifNull: ["$pdfSuccessfulExtractions", 0] },
+          updatedAt: new Date(),
+        } }]
+      );
+      return result.modifiedCount;
+    })().catch((err) => {
+      legacyAllowanceMigration = null;
+      throw err;
+    });
+  }
+  return legacyAllowanceMigration;
+}
+
 export async function getPdfEntitlementSummary(telegramUserId: number) {
   const customerCol = await ensurePdfCustomer(telegramUserId);
   const customer = await customerCol.findOne({ telegramUserId });
   const freeTrialsUsed = customer?.pdfFreeTrialsUsed ?? 0;
   const freeTrialsReserved = customer?.pdfFreeTrialsReserved ?? 0;
+  const freeTrialsGranted = customer?.pdfFreeTrialsGranted ?? 2;
   const pdfCredits = customer?.pdfCredits ?? 0;
   const pdfCreditsReserved = customer?.pdfCreditsReserved ?? 0;
   return {
     freeTrialsUsed,
-    freeTrialsRemaining: Math.max(0, 2 - freeTrialsUsed - freeTrialsReserved - (customer?.pdfFreeTrialsRevoked ?? 0)),
+    freeTrialsGranted,
+    freeTrialsRemaining: Math.max(0, freeTrialsGranted - freeTrialsUsed - freeTrialsReserved - (customer?.pdfFreeTrialsRevoked ?? 0)),
     pdfCreditsAvailable: Math.max(0, pdfCredits - pdfCreditsReserved),
+    totalAvailable: Math.max(0, freeTrialsGranted - freeTrialsUsed - freeTrialsReserved - (customer?.pdfFreeTrialsRevoked ?? 0)) + Math.max(0, pdfCredits - pdfCreditsReserved),
     pdfSuccessfulExtractions: customer?.pdfSuccessfulExtractions ?? 0,
   };
 }
@@ -200,7 +234,7 @@ export async function reservePdfEntitlement(args: {
     "pdfReservations.requestId": { $ne: args.requestId },
   };
   const free = await customerCol.findOneAndUpdate(
-    { ...baseFilter, $expr: { $lt: [{ $add: [{ $ifNull: ["$pdfFreeTrialsUsed", 0] }, { $ifNull: ["$pdfFreeTrialsReserved", 0] }, { $ifNull: ["$pdfFreeTrialsRevoked", 0] }] }, 2] } },
+    { ...baseFilter, $expr: { $lt: [{ $add: [{ $ifNull: ["$pdfFreeTrialsUsed", 0] }, { $ifNull: ["$pdfFreeTrialsReserved", 0] }, { $ifNull: ["$pdfFreeTrialsRevoked", 0] }] }, { $ifNull: ["$pdfFreeTrialsGranted", 2] }] } },
     { $push: { pdfReservations: { requestId: args.requestId, creditType: "free_trial", reservedAt: now, telegramUpdateId: args.telegramUpdateId, telegramFileId: args.telegramFileId } }, $inc: { pdfFreeTrialsReserved: 1 }, $set: { updatedAt: now } },
     { returnDocument: "after" }
   );
@@ -279,14 +313,22 @@ export async function adjustPdfCredits(args: {
   telegramUserId: number;
   adjustment: number;
   adminId: string;
+  expectedTotalBalance?: number;
+  targetBalance?: number;
 }) {
   const customerCol = await ensurePdfCustomer(args.telegramUserId);
   const txCol = await transactions();
   const existing = await txCol.findOne({ requestId: args.requestId });
-  if (existing && (existing.creditType !== "admin_adjustment" || existing.telegramUserId !== args.telegramUserId || existing.adjustment !== args.adjustment)) {
+  if (existing && (
+    existing.creditType !== "admin_adjustment" ||
+    existing.telegramUserId !== args.telegramUserId ||
+    existing.targetBalance !== args.targetBalance ||
+    (args.targetBalance === undefined && existing.adjustment !== args.adjustment)
+  )) {
     throw new Error("PDF credit adjustment request ID was already used for a different adjustment.");
   }
   if (existing?.status === "succeeded") return existing;
+  if (existing && args.targetBalance !== undefined) args.adjustment = existing.adjustment;
   if (!existing) {
     await txCol.insertOne({
       requestId: args.requestId,
@@ -299,14 +341,21 @@ export async function adjustPdfCredits(args: {
       creditAdjustment: { reserved: 0, consumed: 0, refunded: 0 },
       createdAt: new Date(),
       adminId: args.adminId,
+      ...(args.targetBalance !== undefined ? { targetBalance: args.targetBalance } : {}),
     }).catch(async (err: any) => {
       if (err?.code !== 11000) throw err;
     });
   }
   const tx = await txCol.findOne({ requestId: args.requestId });
-  if (tx && (tx.creditType !== "admin_adjustment" || tx.telegramUserId !== args.telegramUserId || tx.adjustment !== args.adjustment)) {
+  if (tx && (
+    tx.creditType !== "admin_adjustment" ||
+    tx.telegramUserId !== args.telegramUserId ||
+    tx.targetBalance !== args.targetBalance ||
+    (args.targetBalance === undefined && tx.adjustment !== args.adjustment)
+  )) {
     throw new Error("PDF credit adjustment request ID was already used for a different adjustment.");
   }
+  if (tx && args.targetBalance !== undefined) args.adjustment = tx.adjustment;
   if (!tx || tx.status === "succeeded") return tx;
 
   let freeTrialAdjustment = 0;
@@ -315,23 +364,50 @@ export async function adjustPdfCredits(args: {
   if (priorAdjustment) {
     freeTrialAdjustment = priorAdjustment.freeTrialAdjustment;
   } else if (!marked && args.adjustment > 0) {
-    const result = await customerCol.updateOne(
-      { telegramUserId: args.telegramUserId, pdfAdminAdjustmentIds: { $ne: args.requestId } },
-      {
+    if (args.expectedTotalBalance !== undefined) {
+      const before = await customerCol.findOne({ telegramUserId: args.telegramUserId });
+      if (!before) throw new Error("Customer not found.");
+      const total = Math.max(0, (before.pdfFreeTrialsGranted ?? 2) - (before.pdfFreeTrialsUsed ?? 0) - (before.pdfFreeTrialsReserved ?? 0) - (before.pdfFreeTrialsRevoked ?? 0)) + Math.max(0, (before.pdfCredits ?? 0) - (before.pdfCreditsReserved ?? 0));
+      if (total !== args.expectedTotalBalance) throw new Error("PDF balance changed. Refresh the customer list and try again.");
+      const guarded = await customerCol.updateOne({
+        telegramUserId: args.telegramUserId,
+        pdfAdminAdjustmentIds: { $ne: args.requestId },
+        pdfCredits: before.pdfCredits ?? 0,
+        pdfCreditsReserved: before.pdfCreditsReserved ?? 0,
+        pdfFreeTrialsGranted: before.pdfFreeTrialsGranted ?? 2,
+        pdfFreeTrialsUsed: before.pdfFreeTrialsUsed ?? 0,
+        pdfFreeTrialsReserved: before.pdfFreeTrialsReserved ?? 0,
+        pdfFreeTrialsRevoked: before.pdfFreeTrialsRevoked ?? 0,
+      }, {
         $inc: { pdfCredits: args.adjustment },
         $addToSet: { pdfAdminAdjustmentIds: args.requestId },
         $push: { pdfAdminAdjustmentRecords: { requestId: args.requestId, adjustment: args.adjustment, freeTrialAdjustment: 0 } },
         $set: { updatedAt: new Date() },
-      }
-    );
-    if (result.modifiedCount !== 1) throw new Error("PDF credit adjustment could not be applied.");
+      });
+      if (guarded.modifiedCount !== 1) throw new Error("PDF balance changed. Refresh the customer list and try again.");
+    } else {
+      const result = await customerCol.updateOne(
+        { telegramUserId: args.telegramUserId, pdfAdminAdjustmentIds: { $ne: args.requestId } },
+        {
+          $inc: { pdfCredits: args.adjustment },
+          $addToSet: { pdfAdminAdjustmentIds: args.requestId },
+          $push: { pdfAdminAdjustmentRecords: { requestId: args.requestId, adjustment: args.adjustment, freeTrialAdjustment: 0 } },
+          $set: { updatedAt: new Date() },
+        }
+      );
+      if (result.modifiedCount !== 1) throw new Error("PDF credit adjustment could not be applied.");
+    }
   } else if (!marked && args.adjustment < 0) {
     let applied = false;
     for (let attempt = 0; attempt < 5 && !applied; attempt++) {
       const before = await customerCol.findOne({ telegramUserId: args.telegramUserId });
       if (!before) throw new Error("Customer not found.");
       const paidAvailable = Math.max(0, (before.pdfCredits ?? 0) - (before.pdfCreditsReserved ?? 0));
-      const trialAvailable = Math.max(0, 2 - (before.pdfFreeTrialsUsed ?? 0) - (before.pdfFreeTrialsReserved ?? 0) - (before.pdfFreeTrialsRevoked ?? 0));
+      const trialAvailable = Math.max(0, (before.pdfFreeTrialsGranted ?? 2) - (before.pdfFreeTrialsUsed ?? 0) - (before.pdfFreeTrialsReserved ?? 0) - (before.pdfFreeTrialsRevoked ?? 0));
+      const totalAvailable = paidAvailable + trialAvailable;
+      if (args.expectedTotalBalance !== undefined && totalAvailable !== args.expectedTotalBalance) {
+        throw new Error("PDF balance changed. Refresh the customer list and try again.");
+      }
       const amount = Math.abs(args.adjustment);
       if (paidAvailable + trialAvailable < amount) {
         throw new Error(`Cannot deduct ${amount} PDF points. Only ${paidAvailable + trialAvailable} unused PDF points remain.`);
@@ -347,6 +423,7 @@ export async function adjustPdfCredits(args: {
           pdfFreeTrialsUsed: before.pdfFreeTrialsUsed ?? 0,
           pdfFreeTrialsReserved: before.pdfFreeTrialsReserved ?? 0,
           pdfFreeTrialsRevoked: before.pdfFreeTrialsRevoked ?? 0,
+          pdfFreeTrialsGranted: before.pdfFreeTrialsGranted ?? 2,
         },
         {
           $inc: { pdfCredits: -paidDeduction, pdfFreeTrialsRevoked: freeTrialDeduction },
@@ -367,6 +444,35 @@ export async function adjustPdfCredits(args: {
   } else if (marked) {
     // Recover older pending adjustment records that predate detailed adjustment markers.
     freeTrialAdjustment = 0;
+  } else if (args.adjustment === 0) {
+    const before = args.expectedTotalBalance === undefined
+      ? null
+      : await customerCol.findOne({ telegramUserId: args.telegramUserId });
+    if (args.expectedTotalBalance !== undefined) {
+      if (!before) throw new Error("Customer not found.");
+      const currentTotal = Math.max(0, (before.pdfFreeTrialsGranted ?? 2) - (before.pdfFreeTrialsUsed ?? 0) - (before.pdfFreeTrialsReserved ?? 0) - (before.pdfFreeTrialsRevoked ?? 0)) + Math.max(0, (before.pdfCredits ?? 0) - (before.pdfCreditsReserved ?? 0));
+      if (currentTotal !== args.expectedTotalBalance) throw new Error("PDF balance changed. Refresh the customer list and try again.");
+    }
+    const result = await customerCol.updateOne(
+      {
+        telegramUserId: args.telegramUserId,
+        pdfAdminAdjustmentIds: { $ne: args.requestId },
+        ...(before ? {
+          pdfCredits: before.pdfCredits ?? 0,
+          pdfCreditsReserved: before.pdfCreditsReserved ?? 0,
+          pdfFreeTrialsGranted: before.pdfFreeTrialsGranted ?? 2,
+          pdfFreeTrialsUsed: before.pdfFreeTrialsUsed ?? 0,
+          pdfFreeTrialsReserved: before.pdfFreeTrialsReserved ?? 0,
+          pdfFreeTrialsRevoked: before.pdfFreeTrialsRevoked ?? 0,
+        } : {}),
+      },
+      {
+        $addToSet: { pdfAdminAdjustmentIds: args.requestId },
+        $push: { pdfAdminAdjustmentRecords: { requestId: args.requestId, adjustment: 0, freeTrialAdjustment: 0 } },
+        $set: { updatedAt: new Date() },
+      }
+    );
+    if (result.modifiedCount !== 1) throw new Error("PDF balance adjustment could not be applied.");
   }
   await txCol.updateOne({ requestId: args.requestId }, { $set: { status: "succeeded", completedAt: new Date(), freeTrialAdjustment, paidCreditAdjustment: args.adjustment - freeTrialAdjustment, creditAdjustment: { reserved: 0, consumed: 0, refunded: 0 } } });
   invalidateCustomerCache(args.telegramUserId);

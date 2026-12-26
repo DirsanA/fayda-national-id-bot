@@ -11,8 +11,11 @@ interface Customer {
   balance: number;
   pdfCredits: number;
   pdfCreditsReserved?: number;
+  pdfFreeTrialsGranted?: number;
   pdfFreeTrialsUsed: number;
+  pdfFreeTrialsReserved?: number;
   pdfFreeTrialsRevoked?: number;
+  pdfTotalAvailable?: number;
   pdfSuccessfulExtractions: number;
   cardTemplate?: "template1" | "template2" | "template3";
   providerLimit?: {
@@ -270,12 +273,13 @@ export default function AdminPage() {
     }
   }
 
-  async function adjustPdfCredit(userId: number, direction: 1 | -1) {
-    const amount = Math.abs(Number(pdfAdjustments[userId]));
+  async function adjustPdfCredit(userId: number, direction: 1 | -1 | "set") {
+    const rawAmount = pdfAdjustments[userId] ?? "";
+    const amount = Math.abs(Number(rawAmount));
     setSuccessMessage(null);
     setError(null);
-    if (!Number.isInteger(amount) || amount < 1) {
-      setError("Enter a positive whole number of PDF credits.");
+    if (!rawAmount.trim() || !Number.isInteger(amount) || amount < 0 || (direction !== "set" && amount < 1)) {
+      setError(direction === "set" ? "Enter a whole-number PDF balance of zero or more." : "Enter a positive whole number of PDF credits.");
       return;
     }
     setPdfAdjustingId(userId);
@@ -283,13 +287,21 @@ export default function AdminPage() {
       const res = await fetch("/api/admin/pdf-credits", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ telegramUserId: userId, adjustment: amount * direction, requestId: crypto.randomUUID() }),
+        body: JSON.stringify(direction === "set"
+          ? { telegramUserId: userId, mode: "set", targetBalance: amount, requestId: crypto.randomUUID() }
+          : { telegramUserId: userId, adjustment: amount * direction, requestId: crypto.randomUUID() }),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.success) throw new Error(data?.message || "PDF credit adjustment failed.");
-      setPdfCustomers((prev) => prev.map((c) => c.telegramUserId === userId ? { ...c, pdfCredits: data.pdfCredits, pdfFreeTrialsRevoked: data.pdfFreeTrialsRevoked } : c));
+      setPdfCustomers((prev) => prev.map((c) => c.telegramUserId === userId ? {
+        ...c,
+        pdfCredits: data.pdfCredits,
+        pdfFreeTrialsGranted: data.pdfFreeTrialsGranted,
+        pdfFreeTrialsRevoked: data.pdfFreeTrialsRevoked,
+        pdfTotalAvailable: data.totalAvailable,
+      } : c));
       setPdfAdjustments((prev) => ({ ...prev, [userId]: "" }));
-      setSuccessMessage(`PDF credits updated for ${userId}. New balance: ${data.pdfCredits}.`);
+      setSuccessMessage(`PDF generations updated for ${userId}. Available: ${data.totalAvailable}.`);
       void fetchPdfTransactions();
     } catch (err) {
       setError(err instanceof Error ? err.message : "PDF credit adjustment failed.");
@@ -1276,7 +1288,7 @@ export default function AdminPage() {
             <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-lg font-semibold text-white">Separate PDF Credits</h2>
-                <p className="text-xs text-slate-400">Two free successful generations per customer. PDF credits are separate from OTP verification balance.</p>
+                <p className="text-xs text-slate-400">Each customer starts with two free successful generations. Paid PDF credits stay separate from OTP balance.</p>
               </div>
               <button type="button" onClick={() => void fetchPdfTransactions()} disabled={pdfHistoryLoading} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 disabled:opacity-50">
                 {pdfHistoryLoading ? "Loading..." : "Refresh history"}
@@ -1285,18 +1297,24 @@ export default function AdminPage() {
             <div className="overflow-x-auto">
               <table className="w-full min-w-[760px] text-left text-sm text-slate-300">
                 <thead className="border-b border-slate-800 text-xs uppercase text-slate-400">
-                  <tr><th className="p-3">Telegram user</th><th className="p-3">PDF credits</th><th className="p-3">Adjust credits</th></tr>
+                  <tr><th className="p-3">Telegram user</th><th className="p-3">PDF generations available</th><th className="p-3">Adjust PDF points</th></tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
                   {pdfCustomers.map((customer) => (
                     <tr key={customer.telegramUserId}>
                       <td className="p-3">{customer.telegramUsername ? `@${customer.telegramUsername}` : customer.telegramUserId}<div className="text-xs text-slate-500">{customer.telegramUserId}</div></td>
-                      <td className="p-3 font-semibold text-violet-300">{Math.max(0, (customer.pdfCredits ?? 0) - (customer.pdfCreditsReserved ?? 0))} available</td>
+                      <td className="p-3 font-semibold text-violet-300">
+                        {customer.pdfTotalAvailable ?? (Math.max(0, (customer.pdfFreeTrialsGranted ?? 2) - (customer.pdfFreeTrialsUsed ?? 0) - (customer.pdfFreeTrialsReserved ?? 0) - (customer.pdfFreeTrialsRevoked ?? 0)) + Math.max(0, (customer.pdfCredits ?? 0) - (customer.pdfCreditsReserved ?? 0)))} available
+                        <div className="text-xs font-normal text-slate-500">
+                          {Math.max(0, (customer.pdfFreeTrialsGranted ?? 2) - (customer.pdfFreeTrialsUsed ?? 0) - (customer.pdfFreeTrialsReserved ?? 0) - (customer.pdfFreeTrialsRevoked ?? 0))} free · {Math.max(0, (customer.pdfCredits ?? 0) - (customer.pdfCreditsReserved ?? 0))} paid
+                        </div>
+                      </td>
                       <td className="p-3">
                         <div className="flex items-center gap-2">
-                          <input type="number" min="1" step="1" aria-label={`PDF credit adjustment for ${customer.telegramUserId}`} value={pdfAdjustments[customer.telegramUserId] ?? ""} onChange={(event) => setPdfAdjustments((prev) => ({ ...prev, [customer.telegramUserId]: event.target.value }))} className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white" />
+                          <input type="number" min="0" step="1" aria-label={`PDF balance or adjustment for ${customer.telegramUserId}`} value={pdfAdjustments[customer.telegramUserId] ?? ""} onChange={(event) => setPdfAdjustments((prev) => ({ ...prev, [customer.telegramUserId]: event.target.value }))} className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white" />
                           <button type="button" disabled={pdfAdjustingId === customer.telegramUserId} onClick={() => void adjustPdfCredit(customer.telegramUserId, 1)} className="rounded bg-violet-700 px-2.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50">{pdfAdjustingId === customer.telegramUserId ? "Saving..." : "Add"}</button>
                           <button type="button" disabled={pdfAdjustingId === customer.telegramUserId} onClick={() => void adjustPdfCredit(customer.telegramUserId, -1)} className="rounded border border-rose-700 px-2.5 py-1.5 text-xs font-semibold text-rose-300 disabled:opacity-50">Deduct</button>
+                          <button type="button" disabled={pdfAdjustingId === customer.telegramUserId} onClick={() => void adjustPdfCredit(customer.telegramUserId, "set")} className="rounded border border-sky-700 px-2.5 py-1.5 text-xs font-semibold text-sky-300 disabled:opacity-50">Set balance</button>
                         </div>
                       </td>
                     </tr>
