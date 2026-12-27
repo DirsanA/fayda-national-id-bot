@@ -6,7 +6,43 @@ export const maxDuration = 300;
 
 const processedUpdates = new Set<number>();
 
+function callbackAckText(data: unknown): string | undefined {
+  if (typeof data !== "string") return undefined;
+  if (data.startsWith("set_template:")) {
+    const template = data.slice("set_template:".length).toUpperCase();
+    return /^TEMPLATE[1-6]$/.test(template) ? `Selected ${template}` : undefined;
+  }
+  if (data.startsWith("demo_card:cancel")) return "Session cleared";
+  if (data.startsWith("demo_card:edit")) return "Choose a field";
+  if (data.startsWith("demo_card:pick:")) return "Editing field";
+  if (data.startsWith("demo_card:to_template")) return "Generating with your template...";
+  if (data.startsWith("demo_card:render")) return "Rendering demo card...";
+  return undefined;
+}
+
+function operationLabel(update: any, fallback: string): string {
+  const message = update?.message || update?.edited_message;
+  const text = typeof message?.text === "string" ? message.text.trim() : "";
+  if (text.startsWith("/")) return text.split(/[\s@]/, 1)[0].toLowerCase();
+  const menuLabels: Record<string, string> = {
+    "🪪 Print ID Card": "print_id_card",
+    "💰 Balance": "balance",
+    "💰 Check Balance": "balance",
+    "Upload the document": "extract_pdf",
+    "📄 Extract Information from PDF": "extract_pdf",
+    "🎨 Card Template": "template_menu",
+    "💳 Recharge (Upload Receipt)": "recharge",
+    "💳 Recharge": "recharge",
+    "❓ Help": "help",
+    "❌ Cancel": "cancel",
+  };
+  if (menuLabels[text]) return menuLabels[text];
+  if (message?.document?.mime_type === "application/pdf") return "pdf_upload";
+  return fallback;
+}
+
 export async function POST(req: NextRequest) {
+  const startedAt = performance.now();
   try {
     // Optional webhook secret verification
     const secretTokenHeader = req.headers.get("x-telegram-bot-api-secret-token");
@@ -44,17 +80,59 @@ export async function POST(req: NextRequest) {
       : update.callback_query
       ? "callback_query"
       : Object.keys(update).find((k) => k !== "update_id") || "other";
+    const operation = operationLabel(update, messageType);
 
-    console.log(`[Telegram Webhook] Received update ID: ${updateId ?? "unknown"} (type: ${messageType})`);
+    if (update.callback_query?.id) {
+      const ack: Record<string, unknown> = {
+        method: "answerCallbackQuery",
+        callback_query_id: update.callback_query.id,
+      };
+      const text = callbackAckText(update.callback_query.data);
+      if (text) ack.text = text;
+
+      after(async () => {
+        const workStartedAt = performance.now();
+        await handleTelegramUpdate(update).catch((handlerErr: unknown) => {
+          const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
+          console.error("[Telegram Webhook] Callback handler failed:", msg);
+        }).finally(() => {
+          console.info(JSON.stringify({
+            metric: "telegram_update_handler_ms",
+            duration_ms: Math.round(performance.now() - workStartedAt),
+            operation: "callback_query",
+          }));
+        });
+      });
+
+      console.info(JSON.stringify({
+        metric: "telegram_callback_ack_response_ms",
+        duration_ms: Math.round(performance.now() - startedAt),
+        update_type: "callback_query",
+      }));
+      return NextResponse.json(ack);
+    }
 
     after(async () => {
+      const workStartedAt = performance.now();
       await handleTelegramUpdate(update).catch((handlerErr: unknown) => {
         const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
-        console.error(`[Telegram Webhook] Error processing update ID ${updateId}:`, msg);
+        console.error("[Telegram Webhook] Update handler failed:", msg);
+      }).finally(() => {
+        console.info(JSON.stringify({
+          metric: "telegram_update_handler_ms",
+          duration_ms: Math.round(performance.now() - workStartedAt),
+          operation,
+        }));
       });
     });
 
-    return NextResponse.json({ ok: true });
+    const response = NextResponse.json({ ok: true });
+    console.info(JSON.stringify({
+      metric: "telegram_webhook_response_ms",
+      duration_ms: Math.round(performance.now() - startedAt),
+      operation,
+    }));
+    return response;
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);
     console.error("[Telegram Webhook] Unexpected route error:", errorMsg);

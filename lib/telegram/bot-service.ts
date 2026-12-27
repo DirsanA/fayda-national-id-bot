@@ -166,6 +166,45 @@ function buildInsufficientPdfBalanceMessage(userId: number): string {
   );
 }
 
+type PdfBalanceSummary = Awaited<ReturnType<typeof getPdfEntitlementSummary>>;
+
+const EMPTY_PDF_BALANCE: PdfBalanceSummary = {
+  freeTrialsUsed: 0,
+  freeTrialsGranted: 0,
+  freeTrialsRemaining: 0,
+  pdfCreditsAvailable: 0,
+  totalAvailable: 0,
+  pdfSuccessfulExtractions: 0,
+};
+
+async function getPdfBalanceForReply(userId: number): Promise<PdfBalanceSummary> {
+  try {
+    // Do not block the normal verification balance if the optional PDF-credit
+    // lookup is slow or MongoDB is temporarily unavailable.
+    return await Promise.race([
+      getPdfEntitlementSummary(userId),
+      new Promise<PdfBalanceSummary>((resolve) =>
+        setTimeout(() => resolve(EMPTY_PDF_BALANCE), 5000)
+      ),
+    ]);
+  } catch (error) {
+    console.error(`[Balance] PDF entitlement lookup failed for user ${userId}:`, error);
+    return EMPTY_PDF_BALANCE;
+  }
+}
+
+async function getCustomerForBalance(userId: number) {
+  try {
+    return await Promise.race([
+      findCustomerByTelegramId(userId),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+    ]);
+  } catch (error) {
+    console.error(`[Balance] Customer lookup failed for user ${userId}:`, error);
+    return null;
+  }
+}
+
 export const MAIN_MENU_KEYBOARD = {
   keyboard: [
     [{ text: "🪪 Print ID Card" }, { text: "💰 Balance" }],
@@ -177,39 +216,10 @@ export const MAIN_MENU_KEYBOARD = {
   persistent: true,
 };
 
-// Check Fayda Provider Balance (uses shared server API key if none provided)
-async function fetchFaydaBalance(apiKey?: string, timeoutMs = 10000): Promise<any> {
-  const effectiveKey = (apiKey || getDefaultFaydaApiKey()).trim();
-  if (!effectiveKey) {
-    throw new Error("No Fayda API key configured on server.");
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const res = await fetch(`${FAYDA_BASE_URL}/balance`, {
-      method: "GET",
-      headers: { "x-api-key": effectiveKey },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    const data = await res.json().catch(() => null);
-    if (!res.ok) {
-      throw new Error(data?.message || `Provider balance request failed (HTTP ${res.status})`);
-    }
-    return data;
-  } catch (err: any) {
-    clearTimeout(timer);
-    if (err?.name === "AbortError") {
-      throw new Error("Provider balance request timed out. Please try again.");
-    }
-    throw err;
-  }
-}
-
 // Resilient fetch helper with timeout and retries for unreliable Telegram/ISP network connections
 async function fetchWithRetry(url: string, options: RequestInit, maxRetries = 3, timeoutMs = 25000): Promise<Response> {
+  const startedAt = performance.now();
+  const apiMethod = url.slice(url.lastIndexOf("/") + 1).split("?")[0];
   let lastError: any = null;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
@@ -221,6 +231,13 @@ async function fetchWithRetry(url: string, options: RequestInit, maxRetries = 3,
         signal: controller.signal,
       });
       clearTimeout(timer);
+      console.info(JSON.stringify({
+        metric: "telegram_api_delivery_ms",
+        method: apiMethod,
+        duration_ms: Math.round(performance.now() - startedAt),
+        attempt,
+        http_ok: res.ok,
+      }));
       return res;
     } catch (err: any) {
       clearTimeout(timer);
@@ -253,7 +270,18 @@ export async function sendTelegramMessage(
         ...extra,
       }),
     });
-    return await res.json().catch(() => null);
+    const result = await res.json().catch(() => null);
+    if (!res.ok) {
+      console.error(`[Telegram sendMessage rejected] chat=${chatId} status=${res.status}:`, result);
+
+      // Markdown parsing errors should never hide an otherwise valid reply.
+      // Retry once without parse_mode so extracted names and Amharic text are delivered.
+      const { parse_mode: _ignoredParseMode, ...plainExtra } = extra;
+      const fallback = await sendTelegramPlainMessage(chatId, text, plainExtra);
+      if (fallback?.ok) return fallback;
+      console.error(`[Telegram plain-text fallback failed] chat=${chatId}:`, fallback);
+    }
+    return result;
   } catch (err) {
     console.error(`[Telegram sendMessage failed to chat ${chatId}]:`, err);
     return null;
@@ -277,7 +305,11 @@ async function sendTelegramPlainMessage(
         ...extra,
       }),
     });
-    return await res.json().catch(() => null);
+    const result = await res.json().catch(() => null);
+    if (!res.ok) {
+      console.error(`[Telegram plain sendMessage rejected] chat=${chatId} status=${res.status}:`, result);
+    }
+    return result;
   } catch (err) {
     console.error(`[Telegram sendTelegramPlainMessage failed to chat ${chatId}]:`, err);
     return null;
@@ -330,6 +362,7 @@ async function handlePdfExtractionUpload(
 
   const telegramUpdateId = String(updateId ?? `${message.message_id ?? Date.now()}-${doc.file_unique_id || doc.file_id}`);
   const requestId = `telegram-pdf:${userId}:${telegramUpdateId}`;
+  const pdfStartedAt = performance.now();
   let reservationHeld = false;
   let deliveryConfirmed = false;
 
@@ -418,6 +451,10 @@ async function handlePdfExtractionUpload(
   } finally {
     clearInterval(actionTimer);
     releaseUserLock(userId);
+    console.info(JSON.stringify({
+      metric: "telegram_pdf_processing_ms",
+      duration_ms: Math.round(performance.now() - pdfStartedAt),
+    }));
   }
 }
 
@@ -531,26 +568,6 @@ async function renderAndSendTemplateCardFromPdf(
       "⚠️ Could not generate the card using your selected template. Please verify the extracted fields and try again."
     );
     return false;
-  }
-}
-
-// Low-level Telegram API helper: answerCallbackQuery
-export async function answerTelegramCallbackQuery(
-  callbackQueryId: string,
-  text?: string
-) {
-  try {
-    const token = getBotToken();
-    await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/answerCallbackQuery`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        callback_query_id: callbackQueryId,
-        text,
-      }),
-    });
-  } catch (err) {
-    console.error(`[Telegram answerCallbackQuery failed]:`, err);
   }
 }
 
@@ -944,7 +961,6 @@ export async function handleTelegramUpdate(update: any) {
   // Support callback queries (e.g. from inline keyboard for template selection)
   if (update?.callback_query) {
     const cb = update.callback_query;
-    const cbId = cb.id;
     const cbData = cb.data;
     const cbUserId = cb.from?.id;
     const cbChatId = cb.message?.chat?.id;
@@ -955,7 +971,6 @@ export async function handleTelegramUpdate(update: any) {
 
       if (action === "cancel") {
         clearSessionData(cbUserId);
-        await answerTelegramCallbackQuery(cbId, "Session cleared");
         await sendTelegramPlainMessage(
           cbChatId,
           "✅ Temporary PDF extraction data has been cleared.",
@@ -965,7 +980,6 @@ export async function handleTelegramUpdate(update: any) {
       }
 
       if (!session.pendingDemoCard) {
-        await answerTelegramCallbackQuery(cbId, "Session expired");
         await sendTelegramPlainMessage(
           cbChatId,
           "Your PDF preview session has expired. Tap 📄 Extract Information from PDF to upload a new document.",
@@ -975,7 +989,6 @@ export async function handleTelegramUpdate(update: any) {
       }
 
       if (action === "edit") {
-        await answerTelegramCallbackQuery(cbId, "Choose a field");
         await sendTelegramPlainMessage(
           cbChatId,
           "✏️ Select which field you would like to correct:",
@@ -988,7 +1001,6 @@ export async function handleTelegramUpdate(update: any) {
         const fieldKey = cbData.split(":")[2] as DemoCardFieldKey;
         const fieldMeta = EDITABLE_DEMO_FIELDS.find((f) => f.key === fieldKey);
         if (!fieldMeta) {
-          await answerTelegramCallbackQuery(cbId, "Invalid field");
           return;
         }
         const currentVal = session.pendingDemoCard[fieldKey]?.displayValue || "Not found";
@@ -997,7 +1009,6 @@ export async function handleTelegramUpdate(update: any) {
           chatId: cbChatId,
           editingDemoField: fieldKey,
         });
-        await answerTelegramCallbackQuery(cbId, `Editing ${fieldMeta.label}`);
         await sendTelegramPlainMessage(
           cbChatId,
           `✏️ Editing: ${fieldMeta.label}\nCurrent value: ${currentVal}\n\nSend the corrected value as a text message (or tap ❌ Cancel to abort).`
@@ -1008,7 +1019,6 @@ export async function handleTelegramUpdate(update: any) {
       if (action === "to_template") {
         const conflicts = getConflictingDemoFields(session.pendingDemoCard);
         if (conflicts.length > 0) {
-          await answerTelegramCallbackQuery(cbId, "Resolve conflicts first");
           const names = conflicts.map((c) => c.label).join(", ");
           await sendTelegramPlainMessage(
             cbChatId,
@@ -1017,7 +1027,6 @@ export async function handleTelegramUpdate(update: any) {
           );
           return;
         }
-        await answerTelegramCallbackQuery(cbId, "Generating with your template...");
         await sendTelegramPlainMessage(cbChatId, "⏳ Generating card using your selected template...");
         await renderAndSendTemplateCardFromPdf(cbUserId, cbChatId, session.pendingDemoCard);
         await sendTelegramPlainMessage(
@@ -1037,7 +1046,6 @@ export async function handleTelegramUpdate(update: any) {
       }
 
       if (action === "render") {
-        await answerTelegramCallbackQuery(cbId, "Rendering demo card...");
         await renderAndSendDemoCard(cbUserId, cbChatId, session.pendingDemoCard);
         await sendTelegramPlainMessage(
           cbChatId,
@@ -1062,7 +1070,6 @@ export async function handleTelegramUpdate(update: any) {
       if (["template1", "template2", "template3", "template4", "template5", "template6"].includes(chosen)) {
         await updateCustomerCardTemplate(cbUserId, chosen).catch(() => null);
         updateSession(cbUserId, { cardTemplate: chosen });
-        await answerTelegramCallbackQuery(cbId, `Selected ${chosen.toUpperCase()}`);
 
         const templateNames: Record<string, string> = {
           template1: "Template 1 (Classic Standard)",
@@ -1296,11 +1303,15 @@ export async function handleTelegramUpdate(update: any) {
     text === "💰 Balance" ||
     text === "💰 Check Balance" ||
     trimmedLower === "balance" ||
-    trimmedLower === "/balance"
+    trimmedLower === "/balance" ||
+    trimmedLower === "check balance"
   ) {
-    // Immediately fetch customer's authoritative record (<5ms with cache)
-    const customer = await findCustomerByTelegramId(userId).catch(() => null);
-    const pdfBalance = await getPdfEntitlementSummary(userId);
+    // Fetch both records in parallel so one slow database operation cannot
+    // prevent the other balance information from being returned.
+    const [customer, pdfBalance] = await Promise.all([
+      getCustomerForBalance(userId),
+      getPdfBalanceForReply(userId),
+    ]);
 
     // If the customer has no registered account, display a clear message asking them to contact the admin
     if (!customer) {
@@ -1402,8 +1413,6 @@ export async function handleTelegramUpdate(update: any) {
         return;
       }
 
-      const adminUsername = (process.env.ADMIN_TELEGRAM_USERNAME || "AIassiter").trim().replace(/^@/, "");
-
       // Check customer registration and balance
       const customer = await findCustomerByTelegramId(userId).catch(() => null);
       const availablePoints = customer && typeof customer.balance === "number" ? customer.balance : 0;
@@ -1416,24 +1425,6 @@ export async function handleTelegramUpdate(update: any) {
           { reply_markup: MAIN_MENU_KEYBOARD }
         );
         return;
-      }
-
-      // Optional live provider service health check using shared server key
-      await sendTelegramAction(chatId, "typing");
-      try {
-        const providerBal = await fetchFaydaBalance(undefined, 6000);
-        if (providerBal && typeof providerBal.points === "number" && providerBal.points <= 0) {
-          clearSessionData(userId);
-          await sendTelegramMessage(
-            chatId,
-            `⚠️ *Provider Service Temporarily Unavailable*\n\nThe provider system currently has 0 available credits. Please contact admin @${adminUsername} to replenish provider credits.`,
-            { reply_markup: MAIN_MENU_KEYBOARD }
-          );
-          return;
-        }
-      } catch (err: any) {
-        console.warn("[Bot] Preliminary provider balance check error (proceeding to FAN entry):", err?.message);
-        // Do not block the verified user from entering FAN if only the status check had a transient blip
       }
 
       clearSessionData(userId);

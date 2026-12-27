@@ -9,6 +9,7 @@ docs/
 .sessions/
 .vercel/
 *.zip
+.env
 
 # Environment variable files
 # .env

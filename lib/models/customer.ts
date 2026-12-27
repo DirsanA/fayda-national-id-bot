@@ -352,16 +352,15 @@ export async function deleteCustomer(
 export async function updateCustomerCardTemplate(
   telegramUserId: number,
   cardTemplate: "template1" | "template2" | "template3" | "template4" | "template5" | "template6"
-): Promise<CustomerDocument | null> {
+): Promise<void> {
   customerCache.delete(telegramUserId);
   const col = await getCustomersCollection();
   const now = new Date();
-  return col.findOneAndUpdate(
+  await col.updateOne(
     { telegramUserId },
     {
       $set: { cardTemplate, updatedAt: now },
-    },
-    { returnDocument: "after" }
+    }
   );
 }
 

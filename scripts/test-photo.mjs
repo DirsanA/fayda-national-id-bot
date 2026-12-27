@@ -1,6 +1,10 @@
 import https from "https";
 
-const token = process.env.TELEGRAM_BOT_TOKEN || "8950342083:AAFRorELVCZ_oUrkUCEppqmi4snagYLLML4";
+const token = process.env.TELEGRAM_BOT_TOKEN;
+if (!token) {
+  console.error("Error: TELEGRAM_BOT_TOKEN environment variable is required.");
+  process.exit(1);
+}
 
 // 1x1 transparent PNG buffer
 const tinyPng = Buffer.from(

@@ -20,7 +20,25 @@ export async function getMongoClient(): Promise<MongoClient> {
   }
 
   if (!global._mongoClientPromise) {
-    client = new MongoClient(uri);
+    client = new MongoClient(uri, { monitorCommands: true });
+    client.on("commandSucceeded", (event) => {
+      console.info(JSON.stringify({
+        metric: "mongodb_command_ms",
+        command: event.commandName,
+        database: event.databaseName,
+        duration_ms: event.duration,
+        ok: true,
+      }));
+    });
+    client.on("commandFailed", (event) => {
+      console.warn(JSON.stringify({
+        metric: "mongodb_command_ms",
+        command: event.commandName,
+        database: event.databaseName,
+        duration_ms: event.duration,
+        ok: false,
+      }));
+    });
     global._mongoClientPromise = client.connect().catch((err) => {
       global._mongoClientPromise = undefined;
       throw err;

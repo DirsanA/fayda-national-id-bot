@@ -565,9 +565,9 @@ export async function extractDigitalIdMedia(
     }
 
     // 6. Targeted high-contrast OCR on the Date of Expiry strip of the right-side front card
-    //    (contains both Ethiopian DD/MM/YYYY and Gregorian YYYY/MM/DD dates, e.g. "13/04/2027 | 2034/12/22")
+    //    (sits below DOB & Sex, right above the FAN barcode box: e.g. "13/04/2027 | 2034/12/22")
     if (!dateOfExpiry) {
-      const expiryStripCanvas = cropCanvasRegion(fullCanvas, 0.68, 0.290, 0.24, 0.065);
+      const expiryStripCanvas = cropCanvasRegion(fullCanvas, 0.68, 0.340, 0.24, 0.042);
       if (expiryStripCanvas) {
         try {
           const expiryPng = preprocessFinStrip(expiryStripCanvas, 3.0);

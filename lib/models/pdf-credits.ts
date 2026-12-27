@@ -48,7 +48,32 @@ async function transactions(): Promise<Collection<PdfTransactionDocument>> {
 async function ensurePdfCustomer(telegramUserId: number) {
   const col = await getCustomersCollection();
   const now = new Date();
-  const alreadyExists = await col.findOne({ telegramUserId }, { projection: { telegramUserId: 1 } });
+  const alreadyExists = await col.findOne(
+    { telegramUserId },
+    { projection: {
+      telegramUserId: 1,
+      pdfFreeTrialsUsed: 1,
+      pdfFreeTrialsGranted: 1,
+      pdfFreeTrialsReserved: 1,
+      pdfFreeTrialsRevoked: 1,
+      pdfCredits: 1,
+      pdfCreditsReserved: 1,
+      pdfSuccessfulExtractions: 1,
+      pdfReservations: 1,
+      pdfFinalizedRequestIds: 1,
+      pdfReleasedRequestIds: 1,
+      pdfAdminAdjustmentIds: 1,
+      pdfAdminAdjustmentRecords: 1,
+    } }
+  );
+  const initializedFields = [
+    "pdfFreeTrialsUsed", "pdfFreeTrialsGranted", "pdfFreeTrialsReserved", "pdfFreeTrialsRevoked",
+    "pdfCredits", "pdfCreditsReserved", "pdfSuccessfulExtractions", "pdfReservations",
+    "pdfFinalizedRequestIds", "pdfReleasedRequestIds", "pdfAdminAdjustmentIds", "pdfAdminAdjustmentRecords",
+  ] as const;
+  if (alreadyExists && initializedFields.every((field) => alreadyExists[field] !== undefined)) {
+    return col;
+  }
   let historyDefaults = { pdfFreeTrialsUsed: 0, pdfFreeTrialsRevoked: 0, pdfCredits: 0, pdfSuccessfulExtractions: 0 };
   if (!alreadyExists) {
     const txCol = await transactions();
@@ -135,7 +160,18 @@ export async function initializeLegacyPdfTrialAllowances() {
 
 export async function getPdfEntitlementSummary(telegramUserId: number) {
   const customerCol = await ensurePdfCustomer(telegramUserId);
-  const customer = await customerCol.findOne({ telegramUserId });
+  const customer = await customerCol.findOne(
+    { telegramUserId },
+    { projection: {
+      pdfFreeTrialsUsed: 1,
+      pdfFreeTrialsGranted: 1,
+      pdfFreeTrialsReserved: 1,
+      pdfFreeTrialsRevoked: 1,
+      pdfCredits: 1,
+      pdfCreditsReserved: 1,
+      pdfSuccessfulExtractions: 1,
+    } }
+  );
   const freeTrialsUsed = customer?.pdfFreeTrialsUsed ?? 0;
   const freeTrialsReserved = customer?.pdfFreeTrialsReserved ?? 0;
   const freeTrialsGranted = customer?.pdfFreeTrialsGranted ?? 2;
