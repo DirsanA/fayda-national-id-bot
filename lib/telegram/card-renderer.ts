@@ -4,15 +4,40 @@ import { createCanvas, loadImage, GlobalFonts, Image } from "@napi-rs/canvas";
 import type { EthiopianIdData } from "@/types/id-card";
 import { formatGregorianDate } from "@/lib/pdf/generate-landscape";
 
-// Ensure Ethiopic fonts are registered in @napi-rs/canvas if available
-try {
-  const fontPath = path.join(process.cwd(), "public", "fonts", "NotoSansEthiopic.ttf");
-  if (fs.existsSync(fontPath)) {
-    GlobalFonts.registerFromPath(fontPath, "NotoSansEthiopic");
+// Ensure required bold fonts are bundled and registered in @napi-rs/canvas.
+// Fail clearly if either required font file is missing — no serif/system fallback.
+const FRONT_LATIN_FONT_FAMILY = "ArimoBold";
+const FRONT_ETHIOPIC_FONT_FAMILY = "NotoSansEthiopicBold";
+
+function assertAndRegisterFrontFonts() {
+  const fontsDir = path.join(process.cwd(), "public", "fonts");
+  const arimoBoldPath = path.join(fontsDir, "Arimo-Bold.ttf");
+  const ethBoldPath = path.join(fontsDir, "NotoSansEthiopic-Bold.ttf");
+  const ethLegacyPath = path.join(fontsDir, "NotoSansEthiopic.ttf");
+
+  if (!fs.existsSync(arimoBoldPath) || fs.statSync(arimoBoldPath).size < 10000) {
+    throw new Error(`Missing or invalid required font: ${arimoBoldPath}. Bundle Arimo-Bold.ttf in public/fonts.`);
   }
-} catch (e) {
-  console.warn("Failed to register server Ethiopic font:", e);
+  if (!fs.existsSync(ethBoldPath) || fs.statSync(ethBoldPath).size < 10000) {
+    throw new Error(`Missing or invalid required font: ${ethBoldPath}. Bundle NotoSansEthiopic-Bold.ttf in public/fonts.`);
+  }
+
+  const okArimo = GlobalFonts.registerFromPath(arimoBoldPath, FRONT_LATIN_FONT_FAMILY);
+  const okEthBold = GlobalFonts.registerFromPath(ethBoldPath, FRONT_ETHIOPIC_FONT_FAMILY);
+  if (!okArimo) {
+    throw new Error(`Failed to register font "${FRONT_LATIN_FONT_FAMILY}" from ${arimoBoldPath}.`);
+  }
+  if (!okEthBold) {
+    throw new Error(`Failed to register font "${FRONT_ETHIOPIC_FONT_FAMILY}" from ${ethBoldPath}.`);
+  }
+
+  // Keep legacy registration for untouched back card / other templates
+  if (fs.existsSync(ethLegacyPath) && fs.statSync(ethLegacyPath).size > 10000) {
+    GlobalFonts.registerFromPath(ethLegacyPath, "NotoSansEthiopic");
+  }
 }
+
+assertAndRegisterFrontFonts();
 
 const CANVAS_WIDTH = 1011;
 const CANVAS_HEIGHT = 638;
@@ -160,10 +185,86 @@ function drawSmartBoldText(
   return totalWidth;
 }
 
+function formatPipePair(left?: string, right?: string): string {
+  const a = (left || "").trim();
+  const b = (right || "").trim();
+  if (a && b) return `${a} | ${b}`;
+  return a || b || "";
+}
+
+function formatFanGroupsOf4(raw?: string): string {
+  const digits = (raw || "").replace(/\D/g, "");
+  if (digits.length === 16) {
+    return digits.replace(/(\d{4})(?=\d)/g, "$1 ");
+  }
+  return (raw || "").trim();
+}
+
+/**
+ * Draws genuine bold mixed Amharic + English text using ONLY the bundled
+ * NotoSansEthiopicBold and ArimoBold fonts.
+ * - ZERO fake stroke boldness.
+ * - ZERO serif or system font fallback.
+ * - Automatically shrinks font size when text exceeds maxWidth.
+ */
+function drawBundledBoldText(
+  ctx: any,
+  text: string,
+  x: number,
+  y: number,
+  size: number,
+  options: {
+    color?: string;
+    maxWidth?: number;
+    minSize?: number;
+    align?: "left" | "center" | "right";
+  } = {}
+): number {
+  if (!text) return 0;
+  const { color = "#020617", maxWidth, minSize = 11, align = "left" } = options;
+
+  const segments = text.split(ETHIOPIC_RUN_RE).filter((s) => s.length > 0);
+  const measureAt = (fontSize: number) => {
+    let total = 0;
+    const measured = segments.map((seg) => {
+      const isEth = /[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]/.test(seg);
+      ctx.font = `${fontSize}px ${isEth ? FRONT_ETHIOPIC_FONT_FAMILY : FRONT_LATIN_FONT_FAMILY}`;
+      const width = ctx.measureText(seg).width;
+      total += width;
+      return { seg, isEth, width };
+    });
+    return { measured, total };
+  };
+
+  let effectiveSize = size;
+  let layout = measureAt(effectiveSize);
+  if (maxWidth && maxWidth > 0) {
+    while (effectiveSize > minSize && layout.total > maxWidth) {
+      effectiveSize -= 0.5;
+      layout = measureAt(effectiveSize);
+    }
+  }
+
+  ctx.save();
+  ctx.textAlign = "left";
+  ctx.fillStyle = color;
+
+  let currX = align === "center" ? x - layout.total / 2 : align === "right" ? x - layout.total : x;
+  for (const m of layout.measured) {
+    ctx.font = `${effectiveSize}px ${m.isEth ? FRONT_ETHIOPIC_FONT_FAMILY : FRONT_LATIN_FONT_FAMILY}`;
+    ctx.fillText(m.seg, currX, y);
+    currX += m.width;
+  }
+
+  ctx.restore();
+  return layout.total;
+}
+
 const T56_FRONT_LAYOUT: Record<
   "template5" | "template6",
   {
     textX: number;
+    maxTextW: number;
     nameAmhY: number;
     nameEngY: number;
     dobY: number;
@@ -177,6 +278,7 @@ const T56_FRONT_LAYOUT: Record<
 > = {
   template5: {
     textX: 405,
+    maxTextW: 375,
     nameAmhY: 204,
     nameEngY: 237,
     dobY: 329,
@@ -188,12 +290,13 @@ const T56_FRONT_LAYOUT: Record<
     fanBoxH: 102,
   },
   template6: {
-    textX: 396,
+    textX: 405,
+    maxTextW: 375,
     nameAmhY: 204,
     nameEngY: 237,
-    dobY: 326,
-    sexY: 387,
-    expiryY: 450,
+    dobY: 329,
+    sexY: 394,
+    expiryY: 461,
     fanBoxX: 448,
     fanBoxY: 504,
     fanBoxW: 260,
@@ -206,18 +309,33 @@ const T56_FRONT_LAYOUT: Record<
  * skin tone, clothing, and natural edges with clean RGBA transparency.
  * Avoids blur, artificial vignettes, halos, or facial distortion.
  */
+/**
+ * Robust, general-purpose portrait background removal for ANY photo size, pose,
+ * hair, clothing, and background color (white, gray, blue, cream, or soft studio gradients).
+ *
+ * Root causes fixed from previous implementation:
+ * 1. Removed the artificial maxDepthY = 0.80 * h cutoff that left solid white patches
+ *    around shoulders/lower edges.
+ * 2. Uses robust median border sampling + perceptual color distance + local neighbor
+ *    gradient continuity so soft studio lighting gradients never leave bright halos.
+ * 3. Protects skin tone (YCbCr chroma) and hair/dark foreground without falsely blocking
+ *    light neutral/cool backdrops.
+ * 4. Applies 2px alpha feathering + background color decontamination (despill) along edges.
+ */
 function isolateSubjectClean(srcCanvas: any) {
   const w = srcCanvas.width;
   const h = srcCanvas.height;
+  if (w < 8 || h < 8) return srcCanvas;
+
   const ctx = srcCanvas.getContext("2d");
   const imgData = ctx.getImageData(0, 0, w, h);
   const data = imgData.data;
 
-  // 1. Check if image already has transparent background in corners
+  // 1. If image already has transparent background in corners, preserve it
   let transparentCorners = 0;
   const cornerChecks = [
-    [0, 0], [w - 1, 0], [0, 5], [w - 1, 5],
-    [Math.floor(w * 0.1), 0], [Math.floor(w * 0.9), 0]
+    [0, 0], [w - 1, 0], [0, Math.min(5, h - 1)], [w - 1, Math.min(5, h - 1)],
+    [Math.floor(w * 0.1), 0], [Math.floor(w * 0.9), 0],
   ];
   for (const [cx, cy] of cornerChecks) {
     if (data[(cy * w + cx) * 4 + 3] < 50) transparentCorners++;
@@ -226,113 +344,196 @@ function isolateSubjectClean(srcCanvas: any) {
     return srcCanvas;
   }
 
-  // 2. Sample background color across top edge and upper corners
-  let bgR = 0, bgG = 0, bgB = 0, bgCount = 0;
-  const sampleW = Math.max(4, Math.floor(w * 0.15));
-  const sampleH = Math.max(4, Math.floor(h * 0.08));
+  // 2. Robust median sampling along the top edge and upper-left / upper-right borders
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  const sampleBandX = Math.max(3, Math.floor(w * 0.08));
+  const sampleBandY = Math.max(3, Math.floor(h * 0.06));
+  const sideMaxY = Math.floor(h * 0.88);
+  const stride = Math.max(1, Math.floor(Math.min(w, h) / 140));
 
-  for (let y = 0; y < sampleH; y++) {
-    for (let x = 0; x < sampleW; x++) {
-      const idxL = (y * w + x) * 4;
-      bgR += data[idxL]; bgG += data[idxL + 1]; bgB += data[idxL + 2]; bgCount++;
-      const idxR = (y * w + (w - 1 - x)) * 4;
-      bgR += data[idxR]; bgG += data[idxR + 1]; bgB += data[idxR + 2]; bgCount++;
+  for (let y = 0; y < sampleBandY; y += stride) {
+    for (let x = 0; x < w; x += stride) {
+      const idx = (y * w + x) * 4;
+      rs.push(data[idx]); gs.push(data[idx + 1]); bs.push(data[idx + 2]);
     }
   }
-  bgR /= bgCount; bgG /= bgCount; bgB /= bgCount;
-
-  // If background is very dark, skip removal
-  if ((bgR + bgG + bgB) / 3 < 80) return srcCanvas;
-
-  let sumSq = 0;
-  for (let y = 0; y < sampleH; y++) {
-    for (let x = 0; x < sampleW; x++) {
+  for (let y = sampleBandY; y < sideMaxY; y += stride) {
+    for (let x = 0; x < sampleBandX; x += stride) {
       const idxL = (y * w + x) * 4;
-      const dL = Math.hypot(data[idxL] - bgR, data[idxL + 1] - bgG, data[idxL + 2] - bgB);
+      rs.push(data[idxL]); gs.push(data[idxL + 1]); bs.push(data[idxL + 2]);
       const idxR = (y * w + (w - 1 - x)) * 4;
-      const dR = Math.hypot(data[idxR] - bgR, data[idxR + 1] - bgG, data[idxR + 2] - bgB);
-      sumSq += (dL * dL + dR * dR);
+      rs.push(data[idxR]); gs.push(data[idxR + 1]); bs.push(data[idxR + 2]);
     }
   }
-  const stdDev = Math.sqrt(sumSq / bgCount);
-  const distThresh = Math.max(26, Math.min(54, stdDev * 2.8 + 18));
-  const solidThresh = distThresh * 0.72;
 
-  const colorDist = (r: number, g: number, b: number) => Math.hypot(r - bgR, g - bgG, b - bgB);
+  const median = (arr: number[]) => {
+    const sorted = arr.slice().sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)] ?? 255;
+  };
+  const bgR = median(rs);
+  const bgG = median(gs);
+  const bgB = median(bs);
+  const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
 
-  const isHumanForeground = (r: number, g: number, b: number) => {
-    if (r < 75 && g < 75 && b < 75) return true; // Dark hair
-    if (r > b + 28 && r > 85 && g > 60) return true; // Skin
+  // Weighted perceptual color distance (emphasizes green/luminance & chroma)
+  const colorDist = (r: number, g: number, b: number, r2: number, g2: number, b2: number) => {
+    const dr = r - r2;
+    const dg = g - g2;
+    const db = b - b2;
+    const rMean = (r + r2) * 0.5;
+    return Math.sqrt(
+      (2 + rMean / 256) * dr * dr +
+      4 * dg * dg +
+      (2 + (255 - rMean) / 256) * db * db
+    );
+  };
+
+  // Compute robust background variance (MAD) from the perimeter samples
+  const sampleDists: number[] = [];
+  for (let i = 0; i < rs.length; i++) {
+    sampleDists.push(colorDist(rs[i], gs[i], bs[i], bgR, bgG, bgB));
+  }
+  const mad = median(sampleDists);
+
+  // Adaptive thresholds: handle clean studio solids and soft lighting gradients
+  const bgDistThresh = Math.max(85, Math.min(200, mad * 3.8 + 78));
+  const bgStepThresh = Math.max(24, Math.min(52, mad * 1.4 + 22));
+
+  // Protect skin tones (only when meaningfully different from the backdrop)
+  const isLikelyForeground = (r: number, g: number, b: number, dBg: number) => {
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    // Strong luminance contrast against a light background (dark hair / dark clothes)
+    if (bgLum > 165 && lum < Math.min(95, bgLum - 85)) return true;
+    // YCbCr skin-tone check gated by chroma difference from bg
+    const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    if (dBg > 58 && cb >= 76 && cb <= 128 && cr >= 133 && cr <= 176 && lum > 35 && lum < 235) {
+      return true;
+    }
     return false;
   };
 
+  // Check if pixel is neutral-light enough to handle bright center studio glow on white/light-gray backdrops
+  const bgIsLightNeutral =
+    bgLum >= 175 && Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB) <= 36;
+  const matchesBgColor = (r: number, g: number, b: number, dBg: number) => {
+    if (dBg <= bgDistThresh) return true;
+    if (bgIsLightNeutral) {
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      // Bright neutral studio-lit center of a light backdrop
+      if (lum >= bgLum - 12 && sat <= 24) return true;
+    }
+    return false;
+  };
+
+  // 3. BFS flood-fill across FULL HEIGHT (y = 0 .. h - 1) from top, left, and right edges
   const visited = new Uint8Array(w * h);
   const queue = new Int32Array(w * h);
-  let qHead = 0, qTail = 0;
-  const maxDepthY = Math.floor(h * 0.80);
+  let qHead = 0;
+  let qTail = 0;
 
-  // Seed top edge
-  for (let x = 0; x < w; x++) {
-    const idx = (0 * w + x) * 4;
+  const trySeed = (p: number) => {
+    if (visited[p]) return;
+    const idx = p * 4;
     const r = data[idx], g = data[idx + 1], b = data[idx + 2];
-    if (!isHumanForeground(r, g, b) && colorDist(r, g, b) < distThresh) {
-      visited[x] = 1;
-      queue[qTail++] = x;
+    const dBg = colorDist(r, g, b, bgR, bgG, bgB);
+    if (!isLikelyForeground(r, g, b, dBg) && matchesBgColor(r, g, b, dBg)) {
+      visited[p] = 1;
+      queue[qTail++] = p;
     }
-  }
+  };
 
-  // Seed upper sides
-  for (let y = 1; y < maxDepthY; y++) {
-    const pL = y * w + 0;
-    const idxL = pL * 4;
-    if (!visited[pL] && !isHumanForeground(data[idxL], data[idxL + 1], data[idxL + 2]) && colorDist(data[idxL], data[idxL + 1], data[idxL + 2]) < distThresh) {
-      visited[pL] = 1;
-      queue[qTail++] = pL;
-    }
-    const pR = y * w + (w - 1);
-    const idxR = pR * 4;
-    if (!visited[pR] && !isHumanForeground(data[idxR], data[idxR + 1], data[idxR + 2]) && colorDist(data[idxR], data[idxR + 1], data[idxR + 2]) < distThresh) {
-      visited[pR] = 1;
-      queue[qTail++] = pR;
-    }
+  for (let x = 0; x < w; x++) {
+    trySeed(x); // Full top edge
+  }
+  for (let y = 1; y < h; y++) {
+    trySeed(y * w);           // Full left edge (0..h-1)
+    trySeed(y * w + (w - 1)); // Full right edge (0..h-1)
   }
 
   while (qHead < qTail) {
     const p = queue[qHead++];
     const px = p % w;
-    const py = Math.floor(p / w);
+    const py = (p - px) / w;
+    const pIdx = p * 4;
+    const pr = data[pIdx], pg = data[pIdx + 1], pb = data[pIdx + 2];
 
-    if (py >= maxDepthY) continue;
-
-    const neighbors = [
-      px > 0 ? p - 1 : -1,
-      px < w - 1 ? p + 1 : -1,
-      py > 0 ? p - w : -1,
-      py < maxDepthY ? p + w : -1
-    ];
-
-    for (const np of neighbors) {
-      if (np >= 0 && !visited[np]) {
-        const nIdx = np * 4;
-        const nr = data[nIdx], ng = data[nIdx + 1], nb = data[nIdx + 2];
-        if (!isHumanForeground(nr, ng, nb) && colorDist(nr, ng, nb) < distThresh) {
-          visited[np] = 1;
-          queue[qTail++] = np;
-        }
+    const checkNeighbor = (np: number) => {
+      if (visited[np]) return;
+      const nIdx = np * 4;
+      const nr = data[nIdx], ng = data[nIdx + 1], nb = data[nIdx + 2];
+      const dBg = colorDist(nr, ng, nb, bgR, bgG, bgB);
+      if (isLikelyForeground(nr, ng, nb, dBg)) return;
+      const dStep = colorDist(nr, ng, nb, pr, pg, pb);
+      if (dStep <= bgStepThresh && matchesBgColor(nr, ng, nb, dBg)) {
+        visited[np] = 1;
+        queue[qTail++] = np;
       }
+    };
+
+    if (px > 0) checkNeighbor(p - 1);
+    if (px < w - 1) checkNeighbor(p + 1);
+    if (py > 0) checkNeighbor(p - w);
+    if (py < h - 1) checkNeighbor(p + w);
+  }
+
+  // 4. Hard-clear connected background pixels, then apply 2px edge feathering + color despill
+  const alpha = new Float32Array(w * h);
+  for (let p = 0; p < w * h; p++) {
+    alpha[p] = visited[p] ? 0 : 1;
+  }
+
+  // Find pixels within 2px of background for smooth anti-aliased edge
+  const edgeDist = new Uint8Array(w * h); // 0 = bg, 1 = 1px inside fg, 2 = 2px inside fg, 3 = interior
+  for (let p = 0; p < w * h; p++) {
+    edgeDist[p] = visited[p] ? 0 : 3;
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      if (edgeDist[p] === 0) continue;
+      const touchesBg =
+        (x > 0 && visited[p - 1]) ||
+        (x < w - 1 && visited[p + 1]) ||
+        (y > 0 && visited[p - w]) ||
+        (y < h - 1 && visited[p + w]);
+      if (touchesBg) edgeDist[p] = 1;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      if (edgeDist[p] !== 3) continue;
+      const touches1 =
+        (x > 0 && edgeDist[p - 1] === 1) ||
+        (x < w - 1 && edgeDist[p + 1] === 1) ||
+        (y > 0 && edgeDist[p - w] === 1) ||
+        (y < h - 1 && edgeDist[p + w] === 1);
+      if (touches1) edgeDist[p] = 2;
     }
   }
 
-  // Apply crisp anti-aliased transparency to background pixels
   for (let p = 0; p < w * h; p++) {
+    const idx = p * 4;
     if (visited[p]) {
-      const idx = p * 4;
-      const d = colorDist(data[idx], data[idx + 1], data[idx + 2]);
-      if (d <= solidThresh) {
-        data[idx + 3] = 0; // True transparent
-      } else {
-        const factor = (d - solidThresh) / (distThresh - solidThresh);
-        data[idx + 3] = Math.round(Math.max(0, Math.min(255, factor * 255)));
+      data[idx + 3] = 0;
+      continue;
+    }
+    const ed = edgeDist[p];
+    if (ed === 1 || ed === 2) {
+      const dBg = colorDist(data[idx], data[idx + 1], data[idx + 2], bgR, bgG, bgB);
+      const t = Math.max(0, Math.min(1, (dBg - 25) / 145));
+      const a = ed === 1 ? Math.min(alpha[p], 0.35 + 0.65 * t) : Math.min(alpha[p], 0.72 + 0.28 * t);
+      data[idx + 3] = Math.round(a * 255);
+
+      // Background color decontamination (remove bright/colored fringe spill)
+      if (a < 0.98 && a > 0.15) {
+        data[idx] = Math.max(0, Math.min(255, Math.round((data[idx] - (1 - a) * bgR) / a)));
+        data[idx + 1] = Math.max(0, Math.min(255, Math.round((data[idx + 1] - (1 - a) * bgG) / a)));
+        data[idx + 2] = Math.max(0, Math.min(255, Math.round((data[idx + 2] - (1 - a) * bgB) / a)));
       }
     }
   }
@@ -521,21 +722,64 @@ export async function renderFrontCardCanvas(
         const photoX = 72;
         const photoY = 198;
 
+        // Trim transparent outer margins so any photo framing/pose fits consistently
+        let srcX = 0;
+        let srcY = 0;
+        let srcW = photoDrawable.width;
+        let srcH = photoDrawable.height;
+        if (templateId === "template6") {
+          const probe = createCanvas(photoDrawable.width, photoDrawable.height);
+          const probeCtx = probe.getContext("2d");
+          probeCtx.drawImage(photoDrawable, 0, 0);
+          const pd = probeCtx.getImageData(0, 0, probe.width, probe.height).data;
+          let minX = probe.width, minY = probe.height, maxX = -1, maxY = -1;
+          for (let py = 0; py < probe.height; py++) {
+            for (let px = 0; px < probe.width; px++) {
+              if (pd[(py * probe.width + px) * 4 + 3] > 30) {
+                if (px < minX) minX = px;
+                if (px > maxX) maxX = px;
+                if (py < minY) minY = py;
+                if (py > maxY) maxY = py;
+              }
+            }
+          }
+          if (maxX > minX && maxY > minY) {
+            srcX = minX;
+            srcY = minY;
+            srcW = maxX - minX + 1;
+            srcH = maxY - minY + 1;
+          }
+        }
+
         const pCanvas = createCanvas(targetW, targetH);
         const pCtx = pCanvas.getContext("2d");
         pCtx.imageSmoothingEnabled = true;
 
-        // Preserve natural aspect ratio without distortion
-        const aspect = photoDrawable.width / photoDrawable.height;
-        let drawW = targetW;
-        let drawH = targetW / aspect;
-        if (drawH < targetH) {
-          drawH = targetH;
-          drawW = targetH * aspect;
+        // Preserve aspect ratio: contain inside targetW x targetH, bottom-aligned so shoulders sit cleanly
+        const aspect = srcW / srcH;
+        let drawW: number;
+        let drawH: number;
+        if (templateId === "template6") {
+          drawW = targetW;
+          drawH = targetW / aspect;
+          if (drawH > targetH) {
+            drawH = targetH;
+            drawW = targetH * aspect;
+          }
+          const offX = (targetW - drawW) / 2;
+          const offY = targetH - drawH;
+          pCtx.drawImage(photoDrawable, srcX, srcY, srcW, srcH, offX, offY, drawW, drawH);
+        } else {
+          drawW = targetW;
+          drawH = targetW / aspect;
+          if (drawH < targetH) {
+            drawH = targetH;
+            drawW = targetH * aspect;
+          }
+          const offX = (targetW - drawW) / 2;
+          const offY = (targetH - drawH) / 2;
+          pCtx.drawImage(photoDrawable, offX, offY, drawW, drawH);
         }
-        const offX = (targetW - drawW) / 2;
-        const offY = (targetH - drawH) / 2;
-        pCtx.drawImage(photoDrawable, offX, offY, drawW, drawH);
 
         ctx.drawImage(pCanvas, photoX, photoY);
       } else if (templateId === "template3") {
@@ -681,77 +925,89 @@ export async function renderFrontCardCanvas(
     const layout = T56_FRONT_LAYOUT[templateId];
     const inkColor = "#020617";
     const isT6 = templateId === "template6";
+    const dobText = formatPipePair(data.dateOfBirthEth, dobGregFormatted);
+    const sexText = formatPipePair(data.sexAmharic, data.sexEnglish);
+    const expiryText = formatPipePair(data.dateOfExpiryEth, expiryGregFormatted);
+    const fanFormatted = isT6 ? formatFanGroupsOf4(data.fanNumber) : data.fanNumber;
 
-    // Full Name (bold Ethiopic + native Arial Bold English; extra subtle weight on template6 English name)
-    drawSmartBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, 24, {
-      color: inkColor,
-    });
-    drawSmartBoldText(ctx, data.fullNameEnglish, layout.textX, layout.nameEngY, 22, {
-      color: inkColor,
-      latinStroke: isT6 ? 0.55 : 0,
-    });
-
-    // Date of Birth
-    drawSmartBoldText(
-      ctx,
-      `${data.dateOfBirthEth} | ${dobGregFormatted}`,
-      layout.textX,
-      layout.dobY,
-      21,
-      { color: inkColor, latinStroke: isT6 ? 0.55 : 0 }
-    );
-
-    // Sex (extra subtle boldness on English sex for template6)
     if (isT6) {
-      const sexPrefixWidth = drawSmartBoldText(
-        ctx,
-        `${data.sexAmharic} | `,
-        layout.textX,
-        layout.sexY,
-        21,
-        { color: inkColor }
-      );
-      drawSmartBoldText(ctx, data.sexEnglish, layout.textX + sexPrefixWidth, layout.sexY, 21, {
+      // Template 6: bundled ArimoBold + NotoSansEthiopicBold ONLY (zero fake stroke, auto-shrink)
+      drawBundledBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, 23, {
         color: inkColor,
-        latinStroke: 0.55,
+        maxWidth: layout.maxTextW,
       });
-    } else {
-      drawSmartBoldText(
+      drawBundledBoldText(ctx, data.fullNameEnglish, layout.textX, layout.nameEngY, 22, {
+        color: inkColor,
+        maxWidth: layout.maxTextW,
+      });
+      if (dobText) {
+        drawBundledBoldText(ctx, dobText, layout.textX, layout.dobY, 21, {
+          color: inkColor,
+          maxWidth: layout.maxTextW,
+        });
+      }
+      if (sexText) {
+        drawBundledBoldText(ctx, sexText, layout.textX, layout.sexY, 21, {
+          color: inkColor,
+          maxWidth: layout.maxTextW,
+        });
+      }
+      if (expiryText) {
+        drawBundledBoldText(ctx, expiryText, layout.textX, layout.expiryY, 21, {
+          color: inkColor,
+          maxWidth: layout.maxTextW,
+        });
+      }
+
+      // FAN: 19px, groups of 4, centered above the barcode using ArimoBold
+      const fanCenterX = layout.fanBoxX + layout.fanBoxW / 2;
+      const barcodePadX = 14;
+      drawBundledBoldText(ctx, fanFormatted, fanCenterX, layout.fanBoxY + 29, 19, {
+        color: inkColor,
+        maxWidth: layout.fanBoxW - 12,
+        align: "center",
+      });
+      drawCode128Barcode(
         ctx,
-        `${data.sexAmharic} | ${data.sexEnglish}`,
-        layout.textX,
-        layout.sexY,
-        21,
-        { color: inkColor }
+        fanFormatted,
+        layout.fanBoxX + barcodePadX,
+        layout.fanBoxY + 37,
+        layout.fanBoxW - barcodePadX * 2,
+        54
+      );
+    } else {
+      drawSmartBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, 24, {
+        color: inkColor,
+      });
+      drawSmartBoldText(ctx, data.fullNameEnglish, layout.textX, layout.nameEngY, 22, {
+        color: inkColor,
+      });
+      if (dobText) {
+        drawSmartBoldText(ctx, dobText, layout.textX, layout.dobY, 21, { color: inkColor });
+      }
+      if (sexText) {
+        drawSmartBoldText(ctx, sexText, layout.textX, layout.sexY, 21, { color: inkColor });
+      }
+      if (expiryText) {
+        drawSmartBoldText(ctx, expiryText, layout.textX, layout.expiryY, 21, { color: inkColor });
+      }
+
+      const fanCenterX = layout.fanBoxX + layout.fanBoxW / 2;
+      const barcodePadX = 14;
+      ctx.fillStyle = inkColor;
+      ctx.font = "bold 21px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(data.fanNumber, fanCenterX, layout.fanBoxY + 29);
+      ctx.textAlign = "left";
+      drawCode128Barcode(
+        ctx,
+        data.fanNumber,
+        layout.fanBoxX + barcodePadX,
+        layout.fanBoxY + 37,
+        layout.fanBoxW - barcodePadX * 2,
+        54
       );
     }
-
-    // Date of Expiry
-    drawSmartBoldText(
-      ctx,
-      `${data.dateOfExpiryEth} | ${expiryGregFormatted}`,
-      layout.textX,
-      layout.expiryY,
-      21,
-      { color: inkColor, latinStroke: isT6 ? 0.55 : 0 }
-    );
-
-    // FAN number and barcode centered inside the template's preprinted white box (no duplicate box)
-    const fanCenterX = layout.fanBoxX + layout.fanBoxW / 2;
-    const barcodePadX = 14;
-    ctx.fillStyle = inkColor;
-    ctx.font = "bold 21px monospace";
-    ctx.textAlign = "center";
-    ctx.fillText(data.fanNumber, fanCenterX, layout.fanBoxY + 29);
-    ctx.textAlign = "left";
-    drawCode128Barcode(
-      ctx,
-      data.fanNumber,
-      layout.fanBoxX + barcodePadX,
-      layout.fanBoxY + 37,
-      layout.fanBoxW - barcodePadX * 2,
-      54
-    );
   }
 
   // 4. Ghost photo - clean, sharp transparent portrait proportioned to match Reference 2
@@ -792,11 +1048,9 @@ export async function renderFrontCardCanvas(
   // 5. Vertical issue date on left margin
   if (templateId === "template5" || templateId === "template6") {
     const isT6 = templateId === "template6";
-    const issueSize = isT6 ? 16 : 14;
-    const issueEthStroke = isT6 ? 0.55 : 0.45;
-    const issueLatinStroke = isT6 ? 0.45 : 0;
-    const issueEth = data.dateOfIssueEth || "";
-    const issueGreg = formatGregorianDate(data.dateOfIssueGreg) || "";
+    const issueSize = isT6 ? 15 : 14;
+    const issueEth = (data.dateOfIssueEth || "").trim();
+    const issueGreg = (formatGregorianDate(data.dateOfIssueGreg) || "").trim();
     const issueLabelColor = isT6 ? "#3B2F1E" : "#B87A1E";
     ctx.save();
     ctx.translate(isT6 ? 31 : 28, 602);
@@ -804,31 +1058,44 @@ export async function renderFrontCardCanvas(
     ctx.textAlign = "left";
 
     let cursorX = 0;
-    const amhLabel = "የተሰጠበት ቀን:";
-    cursorX +=
-      drawSmartBoldText(ctx, amhLabel, cursorX, 0, issueSize, {
-        color: issueLabelColor,
-        ethStroke: issueEthStroke,
-        latinStroke: issueLatinStroke,
-      }) + (isT6 ? 10 : 8);
-
-    cursorX +=
-      drawSmartBoldText(ctx, issueEth, cursorX, 0, issueSize, {
+    if (isT6) {
+      if (issueEth) {
+        cursorX +=
+          drawBundledBoldText(ctx, "የተሰጠበት ቀን:", cursorX, 0, issueSize, {
+            color: issueLabelColor,
+          }) + 8;
+        cursorX +=
+          drawBundledBoldText(ctx, issueEth, cursorX, 0, issueSize, {
+            color: "#020617",
+          }) + 20;
+      }
+      if (issueGreg) {
+        cursorX +=
+          drawBundledBoldText(ctx, "Date of Issue:", cursorX, 0, issueSize, {
+            color: issueLabelColor,
+          }) + 8;
+        drawBundledBoldText(ctx, issueGreg, cursorX, 0, issueSize, {
+          color: "#020617",
+        });
+      }
+    } else {
+      cursorX +=
+        drawSmartBoldText(ctx, "የተሰጠበት ቀን:", cursorX, 0, issueSize, {
+          color: issueLabelColor,
+          ethStroke: 0.45,
+        }) + 8;
+      cursorX +=
+        drawSmartBoldText(ctx, issueEth, cursorX, 0, issueSize, {
+          color: "#020617",
+        }) + 20;
+      cursorX +=
+        drawSmartBoldText(ctx, "Date of Issue:", cursorX, 0, issueSize, {
+          color: issueLabelColor,
+        }) + 8;
+      drawSmartBoldText(ctx, issueGreg, cursorX, 0, issueSize, {
         color: "#020617",
-        latinStroke: issueLatinStroke,
-      }) + (isT6 ? 22 : 20);
-
-    const engLabel = "Date of Issue:";
-    cursorX +=
-      drawSmartBoldText(ctx, engLabel, cursorX, 0, issueSize, {
-        color: issueLabelColor,
-        latinStroke: issueLatinStroke,
-      }) + (isT6 ? 10 : 8);
-
-    drawSmartBoldText(ctx, issueGreg, cursorX, 0, issueSize, {
-      color: "#020617",
-      latinStroke: issueLatinStroke,
-    });
+      });
+    }
     ctx.restore();
   } else {
     ctx.save();

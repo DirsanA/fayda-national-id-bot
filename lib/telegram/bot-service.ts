@@ -1,6 +1,7 @@
 import { setDefaultResultOrder } from "node:dns";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { mapFaydaJsonResponseToIdData } from "@/lib/fayda-mapper";
+import { convertGregorianToEthiopian } from "@/lib/pdf/extract";
 import {
   renderFrontCardBuffer,
   renderBackCardBuffer,
@@ -542,6 +543,20 @@ async function renderAndSendTemplateCardFromPdf(
     };
 
     const idData = mapDemoCardToEthiopianIdData(fullData);
+
+    // Always populate Issue Date with current date and Expiry Date with +8 years
+    // (in both Ethiopian and Gregorian calendars) whenever the PDF does not provide them.
+    const now = new Date();
+    const expiryDate = new Date(now);
+    expiryDate.setFullYear(now.getFullYear() + 8);
+    const fmtGreg = (d: Date) =>
+      `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`;
+
+    if (!idData.dateOfIssueEth) idData.dateOfIssueEth = convertGregorianToEthiopian(now).formatted;
+    if (!idData.dateOfIssueGreg) idData.dateOfIssueGreg = fmtGreg(now);
+    if (!idData.dateOfExpiryEth) idData.dateOfExpiryEth = convertGregorianToEthiopian(expiryDate).formatted;
+    if (!idData.dateOfExpiryGreg) idData.dateOfExpiryGreg = fmtGreg(expiryDate);
+
     const combinedBuf = await renderCombinedCardBuffer(idData, "color", selectedTemplate);
 
     const safeFin = (idData.finNumber || "card").replace(/\s+/g, "");
