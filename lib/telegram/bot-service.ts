@@ -613,6 +613,53 @@ export async function editTelegramMessage(
   }
 }
 
+const TELEGRAM_LOADING_FRAMES = [
+  "✨ Working on your request ·",
+  "✨ Working on your request ··",
+  "✨ Working on your request ···",
+  "✨ Working on your request ··",
+  "✨ Working on your request ·",
+];
+
+async function deleteTelegramMessage(chatId: number, messageId: number) {
+  try {
+    const token = getBotToken();
+    await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/deleteMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+    });
+  } catch (err) {
+    // The loading message may already have been removed by Telegram or the user.
+    console.warn(`[Telegram loading message cleanup failed] chat=${chatId}:`, err);
+  }
+}
+
+export async function startTelegramLoading(update: any): Promise<() => Promise<void>> {
+  const incomingMessage = update?.message || update?.edited_message || update?.callback_query?.message;
+  const chatId = incomingMessage?.chat?.id;
+  if (typeof chatId !== "number") return async () => {};
+
+  const loading = await sendTelegramPlainMessage(chatId, TELEGRAM_LOADING_FRAMES[0]);
+  const messageId = loading?.result?.message_id;
+  if (typeof messageId !== "number") return async () => {};
+
+  let frame = 1;
+  let active = true;
+  const animationTimer = setInterval(() => {
+    if (!active) return;
+    void editTelegramMessage(chatId, messageId, TELEGRAM_LOADING_FRAMES[frame]);
+    frame = (frame + 1) % TELEGRAM_LOADING_FRAMES.length;
+  }, 700);
+
+  return async () => {
+    if (!active) return;
+    active = false;
+    clearInterval(animationTimer);
+    await deleteTelegramMessage(chatId, messageId);
+  };
+}
+
 // Low-level Telegram API helper: sendPhoto
 export async function sendTelegramPhoto(
   chatId: number,
@@ -972,9 +1019,15 @@ async function forwardPaymentScreenshotToAdmin(
 }
 
 // Main Telegram Update Handler
-export async function handleTelegramUpdate(update: any) {
-  // Support callback queries (e.g. from inline keyboard for template selection)
-  if (update?.callback_query) {
+export async function handleTelegramUpdate(
+  update: any,
+  existingStopLoading?: () => Promise<void>
+) {
+  const stopLoading = existingStopLoading || await startTelegramLoading(update);
+
+  try {
+    // Support callback queries (e.g. from inline keyboard for template selection)
+    if (update?.callback_query) {
     const cb = update.callback_query;
     const cbData = cb.data;
     const cbUserId = cb.from?.id;
@@ -1107,14 +1160,14 @@ export async function handleTelegramUpdate(update: any) {
     }
   }
 
-  const message = update?.message || update?.edited_message;
-  if (!message) return;
+    const message = update?.message || update?.edited_message;
+    if (!message) return;
 
-  const chatId = message.chat.id;
-  const userId = message.from?.id || chatId;
+    const chatId = message.chat.id;
+    const userId = message.from?.id || chatId;
 
-  // If user is in PDF Extraction mode, handle uploaded files locally and NEVER forward to admin
-  const currentSession = getSession(userId, chatId);
+    // If user is in PDF Extraction mode, handle uploaded files locally and NEVER forward to admin
+    const currentSession = getSession(userId, chatId);
   if (currentSession.state === "PROCESSING_PDF") {
     if (message.text && (message.text.trim() === "/cancel" || message.text.trim() === "❌ Cancel")) {
       clearSessionData(userId);
@@ -1138,24 +1191,24 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
-  // Check if message contains a payment screenshot or PDF receipt (photo or image/pdf document)
-  const isReceiptAttachment =
+    // Check if message contains a payment screenshot or PDF receipt (photo or image/pdf document)
+    const isReceiptAttachment =
     (message.photo && message.photo.length > 0) ||
     (message.document &&
       (message.document.mime_type?.startsWith("image/") ||
         message.document.mime_type === "application/pdf" ||
         message.document.file_name?.match(/\.(png|jpe?g|webp|pdf)$/i)));
 
-  if (isReceiptAttachment) {
-    await forwardPaymentScreenshotToAdmin(message, userId, chatId);
-    return;
-  }
+    if (isReceiptAttachment) {
+      await forwardPaymentScreenshotToAdmin(message, userId, chatId);
+      return;
+    }
 
-  if (!message.text) return;
-  const text = message.text.trim();
+    if (!message.text) return;
+    const text = message.text.trim();
 
-  // Basic abuse / rate limiting protection
-  if (!checkRateLimit(userId)) {
+    // Basic abuse / rate limiting protection
+    if (!checkRateLimit(userId)) {
     await sendTelegramMessage(
       chatId,
       "⚠️ Too many requests. Please wait a moment before sending another message."
@@ -1163,8 +1216,8 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
-  // Handle Global Cancel Command anytime
-  if (text === "/cancel" || text === "❌ Cancel") {
+    // Handle Global Cancel Command anytime
+    if (text === "/cancel" || text === "❌ Cancel") {
     clearSessionData(userId);
     releaseUserLock(userId);
     await sendTelegramMessage(
@@ -1175,15 +1228,15 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
-  // Handle Global Recharge Command anytime (works from any screen/session state)
-  const isRechargeCommand =
+    // Handle Global Recharge Command anytime (works from any screen/session state)
+    const isRechargeCommand =
     text === "💳 Recharge (Upload Receipt)" ||
     text === "💳 Recharge" ||
     text.toLowerCase() === "/recharge" ||
     text.toLowerCase() === "/topup" ||
     text.toLowerCase().includes("recharge");
 
-  if (isRechargeCommand) {
+    if (isRechargeCommand) {
     clearSessionData(userId);
     releaseUserLock(userId);
     const rechargeMsg = buildRechargeInstructionsMessage(userId);
@@ -1193,14 +1246,14 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
-  // Handle PDF Information Extraction Menu Command (Phase 1 only)
-  const isExtractPdfCmd =
+    // Handle PDF Information Extraction Menu Command (Phase 1 only)
+    const isExtractPdfCmd =
     text === "Upload the document" ||
     text === "📄 Extract Information from PDF" ||
     text === "/extract" ||
     text === "/extractpdf";
 
-  if (isExtractPdfCmd) {
+    if (isExtractPdfCmd) {
     clearSessionData(userId);
     const pdfBalance = await getPdfEntitlementSummary(userId);
     if (pdfBalance.freeTrialsRemaining <= 0 && pdfBalance.pdfCreditsAvailable <= 0) {
@@ -1223,8 +1276,8 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
-  // Handle Help Command
-  if (text === "/help" || text === "❓ Help") {
+    // Handle Help Command
+    if (text === "/help" || text === "❓ Help") {
     await sendTelegramMessage(
       chatId,
       "ℹ️ *Menu & Commands:*\n\n" +
@@ -1241,14 +1294,14 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
-  // Handle Card Template Selection Command
-  const isTemplateCmd =
+    // Handle Card Template Selection Command
+    const isTemplateCmd =
     text === "🎨 Card Template" ||
     text === "/template" ||
     text === "/templates" ||
     text.toLowerCase() === "template";
 
-  if (isTemplateCmd) {
+    if (isTemplateCmd) {
     const customer = await findCustomerByTelegramId(userId).catch(() => null);
     const session = getSession(userId, chatId);
     const currentTemplate = customer?.cardTemplate || session.cardTemplate || "template1";
@@ -1311,9 +1364,9 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
-  // Handle Balance Command (Optimized for instant delivery)
-  const trimmedLower = text.trim().toLowerCase();
-  if (
+    // Handle Balance Command (Optimized for instant delivery)
+    const trimmedLower = text.trim().toLowerCase();
+    if (
     text === "/balance" ||
     text === "💰 Balance" ||
     text === "💰 Check Balance" ||
@@ -1385,15 +1438,15 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
-  // Acquire concurrency lock per user
-  if (!acquireUserLock(userId)) {
+    // Acquire concurrency lock per user
+    if (!acquireUserLock(userId)) {
     console.log(`[Bot] Concurrent request blocked for user ${userId}.`);
     // Silently ignore rapid repeated clicks or updates while lock is held
     return;
   }
 
-  try {
-    const session = getSession(userId, chatId);
+    try {
+      const session = getSession(userId, chatId);
     // Handle /start or /restart command: send welcome and menu
     if (text === "/start" || text === "/restart") {
       clearSessionData(userId);
@@ -1737,7 +1790,10 @@ export async function handleTelegramUpdate(update: any) {
         break;
       }
     }
+    } finally {
+      releaseUserLock(userId);
+    }
   } finally {
-    releaseUserLock(userId);
+    await stopLoading();
   }
 }

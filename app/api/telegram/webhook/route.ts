@@ -1,5 +1,5 @@
 import { after, NextRequest, NextResponse } from "next/server";
-import { handleTelegramUpdate } from "@/lib/telegram/bot-service";
+import { handleTelegramUpdate, startTelegramLoading } from "@/lib/telegram/bot-service";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -81,6 +81,9 @@ export async function POST(req: NextRequest) {
       ? "callback_query"
       : Object.keys(update).find((k) => k !== "update_id") || "other";
     const operation = operationLabel(update, messageType);
+    // Start the visible spinner immediately, before the update handler is
+    // scheduled with `after()` for slower Fayda/PDF/database work.
+    const loadingPromise = startTelegramLoading(update);
 
     if (update.callback_query?.id) {
       const ack: Record<string, unknown> = {
@@ -92,7 +95,8 @@ export async function POST(req: NextRequest) {
 
       after(async () => {
         const workStartedAt = performance.now();
-        await handleTelegramUpdate(update).catch((handlerErr: unknown) => {
+        const stopLoading = await loadingPromise;
+        await handleTelegramUpdate(update, stopLoading).catch((handlerErr: unknown) => {
           const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
           console.error("[Telegram Webhook] Callback handler failed:", msg);
         }).finally(() => {
@@ -114,7 +118,8 @@ export async function POST(req: NextRequest) {
 
     after(async () => {
       const workStartedAt = performance.now();
-      await handleTelegramUpdate(update).catch((handlerErr: unknown) => {
+      const stopLoading = await loadingPromise;
+      await handleTelegramUpdate(update, stopLoading).catch((handlerErr: unknown) => {
         const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
         console.error("[Telegram Webhook] Update handler failed:", msg);
       }).finally(() => {
