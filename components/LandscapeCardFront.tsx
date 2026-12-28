@@ -24,13 +24,13 @@ export function LandscapeCardFront({ data, className = "" }: LandscapeCardFrontP
       <img
         src="/assets/card-front-template.png"
         alt="Ethiopian Digital ID Template"
-        className="absolute inset-0 w-full h-full object-cover select-none pointer-events-none"
+        className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none"
         draggable={false}
       />
 
       {/* 2. Extracted Portrait Photo without background */}
       {data.photoUrl && (
-        <div className="absolute left-[7.2%] top-[21.6%] w-[29.9%] h-[67.4%] rounded-lg overflow-hidden">
+        <div className="top-[21.6%] left-[7.2%] absolute rounded-lg w-[29.9%] h-[67.4%] overflow-hidden">
           <img
             src={data.photoUrl}
             alt={`Portrait of ${data.fullNameEnglish}`}
@@ -40,50 +40,50 @@ export function LandscapeCardFront({ data, className = "" }: LandscapeCardFrontP
       )}
 
       {/* 3. Dynamic Text Overlays directly on pristine background */}
-      <div className="absolute left-[41.3%] top-[28.0%] w-[38%] flex flex-col space-y-[2.2%] leading-tight pointer-events-none">
+      <div className="top-[28.0%] left-[41.3%] absolute flex flex-col space-y-[2.2%] w-[38%] leading-tight pointer-events-none">
         <div>
-          <p className="text-[12.5px] sm:text-[14px] font-extrabold text-slate-950 tracking-tight leading-tight">
+          <p className="font-extrabold text-[12.5px] text-slate-950 sm:text-[14px] leading-tight tracking-tight">
             {data.fullNameAmharic}
           </p>
-          <p className="text-[11.5px] sm:text-[13px] font-bold text-slate-900 tracking-tight leading-tight">
+          <p className="font-bold text-[11.5px] text-slate-900 sm:text-[13px] leading-tight tracking-tight">
             {data.fullNameEnglish}
           </p>
         </div>
 
         <div className="pt-[4.5%]">
-          <p className="text-[11px] sm:text-[12.5px] font-bold text-slate-900 leading-tight">
+          <p className="font-bold text-[11px] text-slate-900 sm:text-[12.5px] leading-tight">
             {data.dateOfBirthEth} <span className="font-normal text-slate-400">|</span> {dobGreg}
           </p>
         </div>
 
         <div className="pt-[4.0%]">
-          <p className="text-[11px] sm:text-[12.5px] font-bold text-slate-900 leading-tight">
+          <p className="font-bold text-[11px] text-slate-900 sm:text-[12.5px] leading-tight">
             {data.sexAmharic} <span className="font-normal text-slate-400">|</span> {data.sexEnglish}
           </p>
         </div>
 
         <div className="pt-[3.5%]">
-          <p className="text-[11px] sm:text-[12.5px] font-bold text-slate-900 leading-tight">
+          <p className="font-bold text-[11px] text-slate-900 sm:text-[12.5px] leading-tight">
             {data.dateOfExpiryEth} <span className="font-normal text-slate-400">|</span> {expiryGreg}
           </p>
         </div>
       </div>
 
       {/* 4. Extracted Barcode & FAN Number inside white container */}
-      <div className="absolute left-[45.1%] top-[77.7%] w-[32.4%] h-[15.0%]">
+      <div className="top-[77.7%] left-[45.1%] absolute w-[32.4%] h-[15.0%]">
         <BarcodeDisplay fanNumber={data.fanNumber} className="w-full h-full" />
       </div>
 
       {/* 5. Extracted Ghost Photo (positioned below Fayda watermark) */}
       {data.photoUrl && (
-        <div className="absolute left-[82.1%] top-[72.1%] w-[11.2%] h-[21.0%] rounded-md overflow-hidden opacity-75 pointer-events-none">
+        <div className="top-[72.1%] left-[82.1%] absolute opacity-75 rounded-md w-[11.2%] h-[21.0%] overflow-hidden pointer-events-none">
           <img src={data.photoUrl} alt="Ghost portrait" className="w-full h-full object-cover" />
         </div>
       )}
 
       {/* 6. Dynamic Vertical Issue Date on Left Margin */}
       <div
-        className="absolute left-[3.6%] bottom-[6.5%] origin-bottom-left -rotate-90 pointer-events-none select-none whitespace-nowrap text-[8.5px] sm:text-[10px] font-bold"
+        className="bottom-[6.5%] left-[3.6%] absolute font-bold text-[8.5px] sm:text-[10px] whitespace-nowrap -rotate-90 origin-bottom-left pointer-events-none select-none"
         style={{ letterSpacing: "0.02em" }}
       >
         <span className="text-[#C68932]">የተሰጠበት ቀን: </span>

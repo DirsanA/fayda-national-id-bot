@@ -322,219 +322,393 @@ const T56_FRONT_LAYOUT: Record<
  *    light neutral/cool backdrops.
  * 4. Applies 2px alpha feathering + background color decontamination (despill) along edges.
  */
+function rgbToLab(r: number, g: number, b: number): [number, number, number] {
+  const lin = (v: number) => {
+    v /= 255;
+    return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  };
+  const lr = lin(r);
+  const lg = lin(g);
+  const lb = lin(b);
+  const x = (lr * 0.4124564 + lg * 0.3575761 + lb * 0.1804375) / 0.95047;
+  const y = lr * 0.2126729 + lg * 0.7151522 + lb * 0.072175;
+  const z = (lr * 0.0193339 + lg * 0.119192 + lb * 0.9503041) / 1.08883;
+  const f = (v: number) => (v > 0.0088564517 ? Math.cbrt(v) : 7.787037 * v + 16 / 116);
+  const fx = f(x);
+  const fy = f(y);
+  const fz = f(z);
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+
+/**
+ * Refined CIELAB + chroma-aware portrait background removal.
+ * Works cleanly on BOTH pure white and non-white (gray, olive, blue, cream, tinted, or
+ * softly shaded) backgrounds without resizing, cropping, or altering the subject.
+ *
+ * Key properties:
+ * 1. Samples top + upper-side borders in CIELAB and locks row-wise wall luminance drift
+ *    to the backdrop chroma so light blue/pink/plaid shoulders never get eaten.
+ * 2. Full-height BFS flood-fill (y = 0..h-1) with tight chroma-weighted Lab distance
+ *    and YCbCr skin protection.
+ * 3. Removes tiny disconnected foreground specks (e.g. stray dots outside shoulders).
+ * 4. Fills tiny enclosed background pinholes inside clothing/hair.
+ * 5. Prunes 1-2px protruding background-colored fragments along shoulder outlines.
+ * 6. Narrow 2px edge-only alpha feathering + color decontamination (despill) to eliminate
+ *    halos while keeping hair, beard, ears, neck, and clothing completely intact.
+ */
 function isolateSubjectClean(srcCanvas: any) {
   const w = srcCanvas.width;
   const h = srcCanvas.height;
+  const total = w * h;
   if (w < 8 || h < 8) return srcCanvas;
 
   const ctx = srcCanvas.getContext("2d");
   const imgData = ctx.getImageData(0, 0, w, h);
   const data = imgData.data;
 
-  // 1. If image already has transparent background in corners, preserve it
+  // 1. Preserve already-transparent images
   let transparentCorners = 0;
-  const cornerChecks = [
+  for (const [cx, cy] of [
     [0, 0], [w - 1, 0], [0, Math.min(5, h - 1)], [w - 1, Math.min(5, h - 1)],
     [Math.floor(w * 0.1), 0], [Math.floor(w * 0.9), 0],
-  ];
-  for (const [cx, cy] of cornerChecks) {
+  ]) {
     if (data[(cy * w + cx) * 4 + 3] < 50) transparentCorners++;
   }
-  if (transparentCorners >= 3) {
-    return srcCanvas;
+  if (transparentCorners >= 3) return srcCanvas;
+
+  // 2. Sample perimeter (top edge + upper 72% of left & right edges, avoiding shoulders)
+  const samplesL: number[] = [];
+  const samplesA: number[] = [];
+  const samplesB: number[] = [];
+  const samplesR: number[] = [];
+  const samplesG: number[] = [];
+  const samplesBl: number[] = [];
+  const bandX = Math.max(3, Math.floor(w * 0.04));
+  const bandY = Math.max(3, Math.floor(h * 0.04));
+  const sideMaxY = Math.floor(h * 0.72);
+  const stride = Math.max(1, Math.floor(Math.min(w, h) / 220));
+
+  const pushSample = (x: number, y: number) => {
+    const i = (y * w + x) * 4;
+    if (data[i + 3] < 200) return;
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    const [L, a, lb] = rgbToLab(r, g, b);
+    samplesL.push(L); samplesA.push(a); samplesB.push(lb);
+    samplesR.push(r); samplesG.push(g); samplesBl.push(b);
+  };
+
+  for (let y = 0; y < bandY; y += stride) {
+    for (let x = 0; x < w; x += stride) pushSample(x, y);
   }
-
-  // 2. Robust median sampling along the top edge and upper-left / upper-right borders
-  const rs: number[] = [];
-  const gs: number[] = [];
-  const bs: number[] = [];
-  const sampleBandX = Math.max(3, Math.floor(w * 0.08));
-  const sampleBandY = Math.max(3, Math.floor(h * 0.06));
-  const sideMaxY = Math.floor(h * 0.88);
-  const stride = Math.max(1, Math.floor(Math.min(w, h) / 140));
-
-  for (let y = 0; y < sampleBandY; y += stride) {
-    for (let x = 0; x < w; x += stride) {
-      const idx = (y * w + x) * 4;
-      rs.push(data[idx]); gs.push(data[idx + 1]); bs.push(data[idx + 2]);
+  for (let y = bandY; y < sideMaxY; y += stride) {
+    for (let x = 0; x < bandX; x += stride) {
+      pushSample(x, y);
+      pushSample(w - 1 - x, y);
     }
   }
-  for (let y = sampleBandY; y < sideMaxY; y += stride) {
-    for (let x = 0; x < sampleBandX; x += stride) {
-      const idxL = (y * w + x) * 4;
-      rs.push(data[idxL]); gs.push(data[idxL + 1]); bs.push(data[idxL + 2]);
-      const idxR = (y * w + (w - 1 - x)) * 4;
-      rs.push(data[idxR]); gs.push(data[idxR + 1]); bs.push(data[idxR + 2]);
-    }
-  }
+  if (!samplesL.length) return srcCanvas;
 
   const median = (arr: number[]) => {
     const sorted = arr.slice().sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 2)] ?? 255;
+    return sorted[Math.floor(sorted.length / 2)];
   };
-  const bgR = median(rs);
-  const bgG = median(gs);
-  const bgB = median(bs);
-  const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
 
-  // Weighted perceptual color distance (emphasizes green/luminance & chroma)
-  const colorDist = (r: number, g: number, b: number, r2: number, g2: number, b2: number) => {
-    const dr = r - r2;
-    const dg = g - g2;
+  const bgL = median(samplesL);
+  const bgA = median(samplesA);
+  const bgB = median(samplesB);
+  const bgR = median(samplesR);
+  const bgG = median(samplesG);
+  const bgBl = median(samplesBl);
+
+  // Skip very dark backdrops so dark hair/clothing is never erased
+  if (bgL < 25) return srcCanvas;
+
+  // Chroma-weighted CIELAB distance: penalizes hue/tint differences strongly
+  const chromaWeight = 2.0;
+  const distLab = (L: number, a: number, b: number, L2: number, a2: number, b2: number) => {
+    const dL = L - L2;
+    const da = a - a2;
     const db = b - b2;
-    const rMean = (r + r2) * 0.5;
-    return Math.sqrt(
-      (2 + rMean / 256) * dr * dr +
-      4 * dg * dg +
-      (2 + (255 - rMean) / 256) * db * db
+    return Math.sqrt(dL * dL + chromaWeight * (da * da + db * db));
+  };
+
+  const sampleDists = samplesL.map((_, i) =>
+    distLab(samplesL[i], samplesA[i], samplesB[i], bgL, bgA, bgB)
+  );
+  const medDist = median(sampleDists);
+  const mad = median(sampleDists.map((d) => Math.abs(d - medDist)));
+
+  const thresh = Math.max(7.2, Math.min(18.0, medDist + 4.2 * mad + 4.8));
+  const stepThresh = Math.max(3.6, Math.min(8.5, thresh * 0.55));
+  const isPureWhiteBg = bgL >= 97 && Math.hypot(bgA, bgB) < 2.2;
+
+  // Precompute CIELAB buffers & global distance to backdrop
+  const Lbuf = new Float32Array(total);
+  const Abuf = new Float32Array(total);
+  const Bbuf = new Float32Array(total);
+  const Dbuf = new Float32Array(total);
+
+  for (let p = 0; p < total; p++) {
+    const i = p * 4;
+    const [L, a, b] = rgbToLab(data[i], data[i + 1], data[i + 2]);
+    Lbuf[p] = L;
+    Abuf[p] = a;
+    Bbuf[p] = b;
+    Dbuf[p] = distLab(L, a, b, bgL, bgA, bgB);
+  }
+
+  // Row-wise background luminance estimate with chroma locked to the global backdrop
+  const rowBgL = new Float32Array(h);
+  for (let y = 0; y < h; y++) {
+    const rl: number[] = [];
+    for (let x = 0; x < bandX; x++) {
+      const pL = y * w + x;
+      if (Dbuf[pL] <= thresh * 1.15 && Math.hypot(Abuf[pL] - bgA, Bbuf[pL] - bgB) <= 3.0) {
+        rl.push(Lbuf[pL]);
+      }
+      const pR = y * w + (w - 1 - x);
+      if (Dbuf[pR] <= thresh * 1.15 && Math.hypot(Abuf[pR] - bgA, Bbuf[pR] - bgB) <= 3.0) {
+        rl.push(Lbuf[pR]);
+      }
+    }
+    rowBgL[y] = rl.length >= 6 ? median(rl) : (y > 0 ? rowBgL[y - 1] : bgL);
+  }
+  for (let y = 0; y < h; y++) {
+    rowBgL[y] = Math.max(bgL - 10, Math.min(bgL + 10, rowBgL[y]));
+  }
+
+  const LocalDbuf = new Float32Array(total);
+  for (let y = 0; y < h; y++) {
+    const rL = rowBgL[y];
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const p = rowOff + x;
+      const dLocal = distLab(Lbuf[p], Abuf[p], Bbuf[p], rL, bgA, bgB);
+      LocalDbuf[p] = Math.min(Dbuf[p], dLocal);
+    }
+  }
+
+  // Protect skin tones only when clearly distinct from the backdrop
+  const isSkin = (p: number) => {
+    const i = p * 4;
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    return (
+      LocalDbuf[p] > 6.5 &&
+      cb >= 76 && cb <= 128 &&
+      cr >= 133 && cr <= 176 &&
+      Lbuf[p] > 18 && Lbuf[p] < 92
     );
   };
 
-  // Compute robust background variance (MAD) from the perimeter samples
-  const sampleDists: number[] = [];
-  for (let i = 0; i < rs.length; i++) {
-    sampleDists.push(colorDist(rs[i], gs[i], bs[i], bgR, bgG, bgB));
-  }
-  const mad = median(sampleDists);
-
-  // Adaptive thresholds: handle clean studio solids and soft lighting gradients
-  const bgDistThresh = Math.max(85, Math.min(200, mad * 3.8 + 78));
-  const bgStepThresh = Math.max(24, Math.min(52, mad * 1.4 + 22));
-
-  // Protect skin tones (only when meaningfully different from the backdrop)
-  const isLikelyForeground = (r: number, g: number, b: number, dBg: number) => {
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    // Strong luminance contrast against a light background (dark hair / dark clothes)
-    if (bgLum > 165 && lum < Math.min(95, bgLum - 85)) return true;
-    // YCbCr skin-tone check gated by chroma difference from bg
-    const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-    const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-    if (dBg > 58 && cb >= 76 && cb <= 128 && cr >= 133 && cr <= 176 && lum > 35 && lum < 235) {
-      return true;
-    }
-    return false;
-  };
-
-  // Check if pixel is neutral-light enough to handle bright center studio glow on white/light-gray backdrops
-  const bgIsLightNeutral =
-    bgLum >= 175 && Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB) <= 36;
-  const matchesBgColor = (r: number, g: number, b: number, dBg: number) => {
-    if (dBg <= bgDistThresh) return true;
-    if (bgIsLightNeutral) {
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const sat = Math.max(r, g, b) - Math.min(r, g, b);
-      // Bright neutral studio-lit center of a light backdrop
-      if (lum >= bgLum - 12 && sat <= 24) return true;
-    }
-    return false;
-  };
-
-  // 3. BFS flood-fill across FULL HEIGHT (y = 0 .. h - 1) from top, left, and right edges
-  const visited = new Uint8Array(w * h);
-  const queue = new Int32Array(w * h);
+  // 3. Edge-seeded BFS flood-fill (top + left + right edges across FULL height y = 0..h-1)
+  const bgMask = new Uint8Array(total);
+  const queue = new Int32Array(total);
   let qHead = 0;
   let qTail = 0;
 
-  const trySeed = (p: number) => {
-    if (visited[p]) return;
-    const idx = p * 4;
-    const r = data[idx], g = data[idx + 1], b = data[idx + 2];
-    const dBg = colorDist(r, g, b, bgR, bgG, bgB);
-    if (!isLikelyForeground(r, g, b, dBg) && matchesBgColor(r, g, b, dBg)) {
-      visited[p] = 1;
+  const effectiveThresh = isPureWhiteBg ? Math.max(thresh, 13.0) : thresh;
+  const seed = (p: number) => {
+    if (bgMask[p]) return;
+    if (LocalDbuf[p] <= effectiveThresh && !isSkin(p)) {
+      bgMask[p] = 1;
       queue[qTail++] = p;
     }
   };
 
-  for (let x = 0; x < w; x++) {
-    trySeed(x); // Full top edge
-  }
+  for (let x = 0; x < w; x++) seed(x);
   for (let y = 1; y < h; y++) {
-    trySeed(y * w);           // Full left edge (0..h-1)
-    trySeed(y * w + (w - 1)); // Full right edge (0..h-1)
+    const pL = y * w;
+    const pR = y * w + (w - 1);
+    if (Math.hypot(Abuf[pL] - bgA, Bbuf[pL] - bgB) <= 3.8 || y < h * 0.72) seed(pL);
+    if (Math.hypot(Abuf[pR] - bgA, Bbuf[pR] - bgB) <= 3.8 || y < h * 0.72) seed(pR);
   }
 
   while (qHead < qTail) {
     const p = queue[qHead++];
-    const px = p % w;
-    const py = (p - px) / w;
-    const pIdx = p * 4;
-    const pr = data[pIdx], pg = data[pIdx + 1], pb = data[pIdx + 2];
+    const x = p % w;
+    const y = (p - x) / w;
+    const pL = Lbuf[p], pA = Abuf[p], pB = Bbuf[p];
 
-    const checkNeighbor = (np: number) => {
-      if (visited[np]) return;
-      const nIdx = np * 4;
-      const nr = data[nIdx], ng = data[nIdx + 1], nb = data[nIdx + 2];
-      const dBg = colorDist(nr, ng, nb, bgR, bgG, bgB);
-      if (isLikelyForeground(nr, ng, nb, dBg)) return;
-      const dStep = colorDist(nr, ng, nb, pr, pg, pb);
-      if (dStep <= bgStepThresh && matchesBgColor(nr, ng, nb, dBg)) {
-        visited[np] = 1;
-        queue[qTail++] = np;
+    const visit = (n: number) => {
+      if (bgMask[n] || isSkin(n)) return;
+      const d = LocalDbuf[n];
+      if (d > effectiveThresh * 1.05) return;
+      if (Dbuf[n] > effectiveThresh * 1.55) return;
+      if (y > h * 0.65 && Math.hypot(Abuf[n] - bgA, Bbuf[n] - bgB) > Math.max(4.6, mad * 5.0 + 3.2)) {
+        return;
+      }
+      const step = distLab(Lbuf[n], Abuf[n], Bbuf[n], pL, pA, pB);
+      if (d <= effectiveThresh * 0.68 || step <= stepThresh) {
+        bgMask[n] = 1;
+        queue[qTail++] = n;
       }
     };
 
-    if (px > 0) checkNeighbor(p - 1);
-    if (px < w - 1) checkNeighbor(p + 1);
-    if (py > 0) checkNeighbor(p - w);
-    if (py < h - 1) checkNeighbor(p + w);
+    if (x > 0) visit(p - 1);
+    if (x < w - 1) visit(p + 1);
+    if (y > 0) visit(p - w);
+    if (y < h - 1) visit(p + w);
   }
 
-  // 4. Hard-clear connected background pixels, then apply 2px edge feathering + color despill
-  const alpha = new Float32Array(w * h);
-  for (let p = 0; p < w * h; p++) {
-    alpha[p] = visited[p] ? 0 : 1;
-  }
+  // 4. Connected-component speck removal on foreground mask
+  const fgLabel = new Int32Array(total);
+  const ccQueue = new Int32Array(total);
+  let nextLabel = 1;
+  let largestLabel = 0;
+  let largestArea = 0;
 
-  // Find pixels within 2px of background for smooth anti-aliased edge
-  const edgeDist = new Uint8Array(w * h); // 0 = bg, 1 = 1px inside fg, 2 = 2px inside fg, 3 = interior
-  for (let p = 0; p < w * h; p++) {
-    edgeDist[p] = visited[p] ? 0 : 3;
-  }
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const p = y * w + x;
-      if (edgeDist[p] === 0) continue;
-      const touchesBg =
-        (x > 0 && visited[p - 1]) ||
-        (x < w - 1 && visited[p + 1]) ||
-        (y > 0 && visited[p - w]) ||
-        (y < h - 1 && visited[p + w]);
-      if (touchesBg) edgeDist[p] = 1;
+  for (let p = 0; p < total; p++) {
+    if (bgMask[p] || fgLabel[p]) continue;
+    const label = nextLabel++;
+    let head = 0, tail = 0;
+    fgLabel[p] = label;
+    ccQueue[tail++] = p;
+    while (head < tail) {
+      const cur = ccQueue[head++];
+      const cx = cur % w;
+      const cy = (cur - cx) / w;
+      if (cx > 0 && !bgMask[cur - 1] && !fgLabel[cur - 1]) { fgLabel[cur - 1] = label; ccQueue[tail++] = cur - 1; }
+      if (cx < w - 1 && !bgMask[cur + 1] && !fgLabel[cur + 1]) { fgLabel[cur + 1] = label; ccQueue[tail++] = cur + 1; }
+      if (cy > 0 && !bgMask[cur - w] && !fgLabel[cur - w]) { fgLabel[cur - w] = label; ccQueue[tail++] = cur - w; }
+      if (cy < h - 1 && !bgMask[cur + w] && !fgLabel[cur + w]) { fgLabel[cur + w] = label; ccQueue[tail++] = cur + w; }
     }
-  }
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const p = y * w + x;
-      if (edgeDist[p] !== 3) continue;
-      const touches1 =
-        (x > 0 && edgeDist[p - 1] === 1) ||
-        (x < w - 1 && edgeDist[p + 1] === 1) ||
-        (y > 0 && edgeDist[p - w] === 1) ||
-        (y < h - 1 && edgeDist[p + w] === 1);
-      if (touches1) edgeDist[p] = 2;
+    if (tail > largestArea) {
+      largestArea = tail;
+      largestLabel = label;
     }
   }
 
-  for (let p = 0; p < w * h; p++) {
-    const idx = p * 4;
-    if (visited[p]) {
-      data[idx + 3] = 0;
-      continue;
+  if (largestLabel > 0) {
+    const minIslandArea = Math.max(25, Math.floor(largestArea * 0.01));
+    const areas = new Int32Array(nextLabel);
+    for (let p = 0; p < total; p++) {
+      if (fgLabel[p] > 0) areas[fgLabel[p]]++;
     }
-    const ed = edgeDist[p];
-    if (ed === 1 || ed === 2) {
-      const dBg = colorDist(data[idx], data[idx + 1], data[idx + 2], bgR, bgG, bgB);
-      const t = Math.max(0, Math.min(1, (dBg - 25) / 145));
-      const a = ed === 1 ? Math.min(alpha[p], 0.35 + 0.65 * t) : Math.min(alpha[p], 0.72 + 0.28 * t);
-      data[idx + 3] = Math.round(a * 255);
-
-      // Background color decontamination (remove bright/colored fringe spill)
-      if (a < 0.98 && a > 0.15) {
-        data[idx] = Math.max(0, Math.min(255, Math.round((data[idx] - (1 - a) * bgR) / a)));
-        data[idx + 1] = Math.max(0, Math.min(255, Math.round((data[idx + 1] - (1 - a) * bgG) / a)));
-        data[idx + 2] = Math.max(0, Math.min(255, Math.round((data[idx + 2] - (1 - a) * bgB) / a)));
+    for (let p = 0; p < total; p++) {
+      const lbl = fgLabel[p];
+      if (lbl > 0 && lbl !== largestLabel && areas[lbl] < minIslandArea) {
+        bgMask[p] = 1;
       }
+    }
+  }
+
+  // 5. Conservative outer-silhouette fragment pruning (removes jagged 1-2px spurs/teeth)
+  const refinedBg = new Uint8Array(bgMask);
+  for (let pass = 0; pass < 2; pass++) {
+    const prev = refinedBg.slice();
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const p = y * w + x;
+        if (prev[p]) continue;
+        let bgN = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            if (prev[(y + dy) * w + (x + dx)]) bgN++;
+          }
+        }
+        if ((bgN >= 5 && LocalDbuf[p] <= effectiveThresh * 1.45) || bgN >= 6) {
+          refinedBg[p] = 1;
+        }
+      }
+    }
+  }
+
+  // Fill tiny enclosed background pinholes inside clothing/hair
+  const bgVisited2 = new Uint8Array(total);
+  const maxHoleArea = Math.max(80, Math.floor(largestArea * 0.002));
+  for (let p = 0; p < total; p++) {
+    if (!refinedBg[p] || bgVisited2[p]) continue;
+    let head = 0, tail = 0;
+    let touchesEdge = false;
+    bgVisited2[p] = 1;
+    ccQueue[tail++] = p;
+    while (head < tail) {
+      const cur = ccQueue[head++];
+      const cx = cur % w;
+      const cy = (cur - cx) / w;
+      if (cx === 0 || cx === w - 1 || cy === 0 || cy === h - 1) touchesEdge = true;
+      if (cx > 0 && refinedBg[cur - 1] && !bgVisited2[cur - 1]) { bgVisited2[cur - 1] = 1; ccQueue[tail++] = cur - 1; }
+      if (cx < w - 1 && refinedBg[cur + 1] && !bgVisited2[cur + 1]) { bgVisited2[cur + 1] = 1; ccQueue[tail++] = cur + 1; }
+      if (cy > 0 && refinedBg[cur - w] && !bgVisited2[cur - w]) { bgVisited2[cur - w] = 1; ccQueue[tail++] = cur - w; }
+      if (cy < h - 1 && refinedBg[cur + w] && !bgVisited2[cur + w]) { bgVisited2[cur + w] = 1; ccQueue[tail++] = cur + w; }
+    }
+    if (!touchesEdge && tail < maxHoleArea) {
+      for (let i = 0; i < tail; i++) refinedBg[ccQueue[i]] = 0;
+    }
+  }
+
+  // 6. Narrow 2px edge-only alpha feathering + background color decontamination (despill)
+  const alpha = new Float32Array(total);
+  const rim = new Uint8Array(total);
+  for (let p = 0; p < total; p++) {
+    alpha[p] = refinedBg[p] ? 0 : 1;
+    rim[p] = refinedBg[p] ? 0 : 3;
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      if (!rim[p]) continue;
+      if (
+        (x > 0 && refinedBg[p - 1]) ||
+        (x < w - 1 && refinedBg[p + 1]) ||
+        (y > 0 && refinedBg[p - w]) ||
+        (y < h - 1 && refinedBg[p + w])
+      ) {
+        rim[p] = 1;
+      }
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      if (rim[p] !== 3) continue;
+      if (
+        (x > 0 && rim[p - 1] === 1) ||
+        (x < w - 1 && rim[p + 1] === 1) ||
+        (y > 0 && rim[p - w] === 1) ||
+        (y < h - 1 && rim[p + w] === 1)
+      ) {
+        rim[p] = 2;
+      }
+    }
+  }
+
+  const smoothAlpha = new Float32Array(alpha);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const p = y * w + x;
+      if (rim[p] === 0 || rim[p] === 3) continue;
+      let sum = 0;
+      let wt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const kv = (dx === 0 ? 2 : 1) * (dy === 0 ? 2 : 1);
+          sum += alpha[(y + dy) * w + (x + dx)] * kv;
+          wt += kv;
+        }
+      }
+      const blurred = sum / wt;
+      const d = LocalDbuf[p];
+      const colorFactor = Math.max(0, Math.min(1, (d - effectiveThresh * 0.50) / (effectiveThresh * 1.15)));
+      if (rim[p] === 1) {
+        smoothAlpha[p] = Math.min(blurred, 0.18 + 0.82 * colorFactor);
+      } else {
+        smoothAlpha[p] = Math.min(1, Math.max(0.72, 0.5 * alpha[p] + 0.5 * blurred) * (0.82 + 0.18 * colorFactor));
+      }
+    }
+  }
+
+  for (let p = 0; p < total; p++) {
+    const i = p * 4;
+    const a = smoothAlpha[p];
+    data[i + 3] = Math.round(Math.max(0, Math.min(1, a)) * 255);
+    if ((rim[p] === 1 || rim[p] === 2) && a > 0.12 && a < 0.96) {
+      data[i] = Math.max(0, Math.min(255, Math.round((data[i] - (1 - a) * bgR) / a)));
+      data[i + 1] = Math.max(0, Math.min(255, Math.round((data[i + 1] - (1 - a) * bgG) / a)));
+      data[i + 2] = Math.max(0, Math.min(255, Math.round((data[i + 2] - (1 - a) * bgBl) / a)));
     }
   }
 
