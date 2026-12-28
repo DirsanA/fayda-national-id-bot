@@ -45,6 +45,18 @@ import {
   type DemoCardData,
   type DemoCardFieldKey,
 } from "@/lib/pdf-extractor";
+import {
+  PHOTO_STYLE_PREVIEW_IDS,
+  loadTemplatePreviewAssets,
+  loadPhotoStylePreviewAssets,
+  readTemplatePreviewCache,
+  saveTemplatePreviewEntries,
+  acquireTemplatePreviewCacheLock,
+  releaseTemplatePreviewCacheLock,
+  waitForTemplatePreviewCache,
+  type TemplatePreviewAsset,
+  type TemplatePreviewEntry,
+} from "@/lib/telegram/template-preview-cache";
 
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 const FAYDA_BASE_URL = "https://otp.affiliate.pro.et/api/v1";
@@ -591,15 +603,6 @@ async function renderAndSendTemplateCardFromPdf(
   }
 }
 
-const TEMPLATE_PREVIEW_IDS: CardTemplateId[] = [
-  "template1",
-  "template2",
-  "template3",
-  "template4",
-  "template5",
-  "template6",
-];
-
 function buildTemplatePreviewData(): EthiopianIdData {
   return {
     fullNameAmharic: "ተስታ ተስታ ተስታ",
@@ -632,17 +635,123 @@ function buildTemplatePreviewData(): EthiopianIdData {
 async function sendTemplatePreviewSelection(
   chatId: number
 ) {
-  const previewData = buildTemplatePreviewData();
+  const assets = await loadTemplatePreviewAssets();
   await sendTelegramAction(chatId, "upload_photo");
 
-  for (let i = 0; i < TEMPLATE_PREVIEW_IDS.length; i++) {
-    const templateId = TEMPLATE_PREVIEW_IDS[i];
-    const previewBuffer = await renderCombinedCardBuffer(
-      previewData,
-      "color",
-      templateId
+  let cache: Awaited<ReturnType<typeof readTemplatePreviewCache>> = null;
+  try {
+    cache = await readTemplatePreviewCache();
+  } catch (error) {
+    // Preview caching is an optimization. A database outage should not stop
+    // users from receiving the existing local assets.
+    console.warn("[Telegram template previews] Cache lookup failed; using direct uploads:", error);
+  }
+
+  let lockToken: string | null = null;
+  try {
+    const cacheIsComplete = Boolean(
+      cache?.previews &&
+        assets.every((asset) => {
+          const entry = cache?.previews?.[asset.templateId];
+          return Boolean(entry?.fileId && entry.assetKey === asset.assetKey);
+        })
     );
-    await sendTelegramPhoto(chatId, previewBuffer, `${templateId}-preview.png`, `Template: ${i + 1}`);
+
+    if (!cacheIsComplete) {
+      const candidateToken = `${process.pid}-${Date.now()}-${Math.random()}`;
+      try {
+        if (await acquireTemplatePreviewCacheLock(candidateToken)) {
+          lockToken = candidateToken;
+          // Re-read once after acquiring the lock because another server
+          // instance may have completed some uploads before this request.
+          cache = await readTemplatePreviewCache();
+        } else {
+          cache = await waitForTemplatePreviewCache();
+        }
+      } catch (error) {
+        console.warn("[Telegram template previews] Cache lock unavailable; using direct uploads:", error);
+      }
+    }
+
+    const acquireReplacementLock = async () => {
+      if (lockToken) return;
+      const replacementToken = `${process.pid}-${Date.now()}-${Math.random()}`;
+      try {
+        const acquired = await acquireTemplatePreviewCacheLock(replacementToken);
+        if (acquired) {
+          lockToken = replacementToken;
+          cache = await readTemplatePreviewCache();
+        } else {
+          cache = await waitForTemplatePreviewCache();
+        }
+      } catch (error) {
+        // If MongoDB is unavailable, direct upload remains a safe fallback.
+        console.warn("[Telegram template previews] Could not lock invalid file_id replacement:", error);
+      }
+    };
+
+    const updatedEntries: Partial<Record<CardTemplateId, TemplatePreviewEntry>> = {};
+    for (let i = 0; i < assets.length; i++) {
+      const asset = assets[i];
+      const cachedEntry = cache?.previews?.[asset.templateId];
+      const cacheMatchesAsset = Boolean(
+        cachedEntry?.fileId && cachedEntry.assetKey === asset.assetKey
+      );
+
+      if (cacheMatchesAsset) {
+        const cachedResult = await sendTelegramPhotoFileId(
+          chatId,
+          cachedEntry!.fileId,
+          `Template: ${i + 1}`
+        );
+        if (cachedResult?.ok) continue;
+
+        // A stale Telegram file_id is unusual, but replacement is serialized
+        // as well so concurrent requests do not upload the same asset twice.
+        await acquireReplacementLock();
+        const refreshedEntry = cache?.previews?.[asset.templateId];
+        if (refreshedEntry?.fileId && refreshedEntry.assetKey === asset.assetKey) {
+          const refreshedResult = await sendTelegramPhotoFileId(
+            chatId,
+            refreshedEntry.fileId,
+            `Template: ${i + 1}`
+          );
+          if (refreshedResult?.ok) continue;
+        }
+      }
+
+      const uploaded = await sendTelegramPhoto(
+        chatId,
+        asset.buffer,
+        asset.filename,
+        `Template: ${i + 1}`,
+        asset.mimeType
+      );
+      const photos = uploaded?.result?.photo;
+      const fileId = Array.isArray(photos)
+        ? photos[photos.length - 1]?.file_id
+        : undefined;
+      if (!uploaded?.ok || typeof fileId !== "string" || fileId.length === 0) {
+        throw new Error(`Telegram could not deliver the preview for ${asset.templateId}.`);
+      }
+      updatedEntries[asset.templateId] = { fileId, assetKey: asset.assetKey };
+    }
+
+    if (Object.keys(updatedEntries).length > 0) {
+      try {
+        await saveTemplatePreviewEntries(updatedEntries);
+      } catch (error) {
+        // The current request already delivered the images. A later request
+        // can safely upload again if persistence is temporarily unavailable.
+        console.warn("[Telegram template previews] Could not persist file_ids:", error);
+      }
+    }
+  } finally {
+    if (lockToken) {
+      await releaseTemplatePreviewCacheLock(lockToken).catch((error) => {
+        console.warn("[Telegram template previews] Failed to release cache lock:", error);
+      });
+    }
   }
 
   await sendTelegramMessage(chatId, "Please choose a background template:", {
@@ -661,6 +770,95 @@ async function sendTemplatePreviewSelection(
           { text: "6", callback_data: "set_template:template6" },
         ],
       ],
+    },
+  });
+}
+
+async function sendPhotoStylePreviewSelection(chatId: number) {
+  const assets = await loadPhotoStylePreviewAssets();
+  await sendTelegramAction(chatId, "upload_photo");
+
+  let cache: Awaited<ReturnType<typeof readTemplatePreviewCache>> = null;
+  try {
+    cache = await readTemplatePreviewCache("photo-style");
+  } catch (error) {
+    console.warn("[Telegram photo style previews] Cache lookup failed; using direct uploads:", error);
+  }
+
+  let lockToken: string | null = null;
+  try {
+    const cacheIsComplete = Boolean(
+      cache?.previews &&
+        assets.every((asset) => {
+          const entry = cache?.previews?.[asset.style];
+          return Boolean(entry?.fileId && entry.assetKey === asset.assetKey);
+        })
+    );
+
+    if (!cacheIsComplete) {
+      const candidateToken = `${process.pid}-${Date.now()}-${Math.random()}`;
+      try {
+        if (await acquireTemplatePreviewCacheLock(candidateToken, "photo-style")) {
+          lockToken = candidateToken;
+          cache = await readTemplatePreviewCache("photo-style");
+        } else {
+          cache = await waitForTemplatePreviewCache(90_000, "photo-style", PHOTO_STYLE_PREVIEW_IDS);
+        }
+      } catch (error) {
+        console.warn("[Telegram photo style previews] Cache lock unavailable; using direct uploads:", error);
+      }
+    }
+
+    const updatedEntries: Partial<Record<BotPhotoStyle, TemplatePreviewEntry>> = {};
+    for (let i = 0; i < assets.length; i++) {
+      const asset = assets[i];
+      const caption = asset.style === "color" ? "Color Photo (1)" : "Dark Photo (2)";
+      const cachedEntry = cache?.previews?.[asset.style];
+      const cacheMatchesAsset = Boolean(
+        cachedEntry?.fileId && cachedEntry.assetKey === asset.assetKey
+      );
+
+      if (cacheMatchesAsset) {
+        const cachedResult = await sendTelegramPhotoFileId(chatId, cachedEntry!.fileId, caption);
+        if (cachedResult?.ok) continue;
+      }
+
+      const uploaded = await sendTelegramPhoto(
+        chatId,
+        asset.buffer,
+        asset.filename,
+        caption,
+        asset.mimeType
+      );
+      const photos = uploaded?.result?.photo;
+      const fileId = Array.isArray(photos) ? photos[photos.length - 1]?.file_id : undefined;
+      if (!uploaded?.ok || typeof fileId !== "string" || fileId.length === 0) {
+        throw new Error(`Telegram could not deliver the ${asset.style} photo preview.`);
+      }
+      updatedEntries[asset.style] = { fileId, assetKey: asset.assetKey };
+    }
+
+    if (Object.keys(updatedEntries).length > 0) {
+      try {
+        await saveTemplatePreviewEntries(updatedEntries, "photo-style");
+      } catch (error) {
+        console.warn("[Telegram photo style previews] Could not persist file_ids:", error);
+      }
+    }
+  } finally {
+    if (lockToken) {
+      await releaseTemplatePreviewCacheLock(lockToken, "photo-style").catch((error) => {
+        console.warn("[Telegram photo style previews] Failed to release cache lock:", error);
+      });
+    }
+  }
+
+  await sendTelegramMessage(chatId, "Please choose a photo style:", {
+    reply_markup: {
+      inline_keyboard: [[
+        { text: "1 Color", callback_data: "set_photo_style:color" },
+        { text: "2 Dark", callback_data: "set_photo_style:bw" },
+      ]],
     },
   });
 }
@@ -692,13 +890,50 @@ export async function editTelegramMessage(
   }
 }
 
-const TELEGRAM_LOADING_FRAMES = [
-  "✨ Working on your request ·",
-  "✨ Working on your request ··",
-  "✨ Working on your request ···",
-  "✨ Working on your request ··",
-  "✨ Working on your request ·",
-];
+const TELEGRAM_LOADING_MESSAGE = "\u2728 Working on your request...";
+
+function shouldShowTelegramLoading(update: any): boolean {
+  const callbackData = update?.callback_query?.data;
+  if (typeof callbackData === "string") {
+    return (
+      callbackData.startsWith("set_template:") ||
+      callbackData.startsWith("set_photo_style:") ||
+      callbackData.startsWith("demo_card:render") ||
+      callbackData.startsWith("demo_card:to_template")
+    );
+  }
+
+  const message = update?.message || update?.edited_message;
+  if (!message) return false;
+  if (message.document || message.photo) return true;
+  if (typeof message.text !== "string") return false;
+
+  const text = message.text.trim();
+  const lower = text.toLowerCase();
+  if (lower === "/start" || lower === "/restart" || lower === "/help" || lower === "/cancel") {
+    return false;
+  }
+  if (lower.includes("help") || lower.includes("cancel")) return false;
+  if (
+    lower.includes("print id card") ||
+    lower.includes("balance") ||
+    lower.includes("upload the document") ||
+    lower.includes("extract information") ||
+    lower.includes("dark / color") ||
+    lower.includes("photo style") ||
+    lower.includes("card template") ||
+    lower.includes("recharge") ||
+    lower === "template" ||
+    lower === "/template" ||
+    lower === "/templates"
+  ) {
+    return true;
+  }
+
+  const session = getSession(message.from?.id || message.chat?.id, message.chat?.id);
+  if (session.state === "WAITING_FOR_FAN" || session.state === "WAITING_FOR_OTP") return true;
+  return /^\d{16}$/.test(text.replace(/[\s-]/g, "")) || /^\d{6}$/.test(text.replace(/[\s-]/g, ""));
+}
 
 async function deleteTelegramMessage(chatId: number, messageId: number) {
   try {
@@ -715,26 +950,21 @@ async function deleteTelegramMessage(chatId: number, messageId: number) {
 }
 
 export async function startTelegramLoading(update: any): Promise<() => Promise<void>> {
+  if (!shouldShowTelegramLoading(update)) return async () => {};
+
   const incomingMessage = update?.message || update?.edited_message || update?.callback_query?.message;
   const chatId = incomingMessage?.chat?.id;
   if (typeof chatId !== "number") return async () => {};
 
-  const loading = await sendTelegramPlainMessage(chatId, TELEGRAM_LOADING_FRAMES[0]);
+  const loading = await sendTelegramPlainMessage(chatId, TELEGRAM_LOADING_MESSAGE);
   const messageId = loading?.result?.message_id;
   if (typeof messageId !== "number") return async () => {};
 
-  let frame = 1;
   let active = true;
-  const animationTimer = setInterval(() => {
-    if (!active) return;
-    void editTelegramMessage(chatId, messageId, TELEGRAM_LOADING_FRAMES[frame]);
-    frame = (frame + 1) % TELEGRAM_LOADING_FRAMES.length;
-  }, 700);
 
   return async () => {
     if (!active) return;
     active = false;
-    clearInterval(animationTimer);
     await deleteTelegramMessage(chatId, messageId);
   };
 }
@@ -744,13 +974,14 @@ export async function sendTelegramPhoto(
   chatId: number,
   photoBuffer: Buffer,
   filename: string,
-  caption?: string
+  caption?: string,
+  mimeType = "image/png"
 ) {
   const token = getBotToken();
   const formData = new FormData();
   formData.append("chat_id", String(chatId));
 
-  const blob = new Blob([new Uint8Array(photoBuffer)], { type: "image/png" });
+  const blob = new Blob([new Uint8Array(photoBuffer)], { type: mimeType });
   formData.append("photo", blob, filename);
 
   if (caption) {
@@ -771,6 +1002,35 @@ export async function sendTelegramPhoto(
     return data;
   } catch (photoErr) {
     console.error(`[Telegram sendPhoto Network Error]:`, photoErr);
+    return null;
+  }
+}
+
+// Send a Telegram-hosted photo without uploading the original bytes again.
+// Telegram file_ids are persistent and are reused by template previews.
+export async function sendTelegramPhotoFileId(
+  chatId: number,
+  fileId: string,
+  caption?: string
+) {
+  try {
+    const token = getBotToken();
+    const res = await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/sendPhoto`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        photo: fileId,
+        ...(caption ? { caption } : {}),
+      }),
+    });
+    const result = await res.json().catch(() => null);
+    if (!res.ok || !result?.ok) {
+      console.warn(`[Telegram sendPhoto file_id rejected] chat=${chatId} status=${res.status}:`, result);
+    }
+    return result;
+  } catch (error) {
+    console.warn(`[Telegram sendPhoto file_id failed] chat=${chatId}:`, error);
     return null;
   }
 }
@@ -1396,6 +1656,19 @@ export async function handleTelegramUpdate(
     text.toLowerCase() === "photo style";
 
     if (isPhotoStyleCmd) {
+    try {
+      await sendPhotoStylePreviewSelection(chatId);
+    } catch (error) {
+      console.error(`[Telegram photo style previews] Failed for user ${userId}:`, error);
+      await sendTelegramPlainMessage(
+        chatId,
+        "\u26a0\ufe0f Dark/Color previews are temporarily unavailable. Please try again in a moment.",
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
+    }
+    return;
+
+    /*
     const customer = await findCustomerByTelegramId(userId).catch(() => null);
     const session = getSession(userId, chatId);
     const currentPhotoStyle: BotPhotoStyle = customer?.photoStyle || session.photoStyle || "color";
@@ -1420,6 +1693,7 @@ export async function handleTelegramUpdate(
       { reply_markup: photoStyleMarkup }
     );
     return;
+    */
   }
 
     // Handle Card Template Selection Command
@@ -1430,7 +1704,16 @@ export async function handleTelegramUpdate(
     text.toLowerCase() === "template";
 
     if (isTemplateCmd) {
-    await sendTemplatePreviewSelection(chatId);
+    try {
+      await sendTemplatePreviewSelection(chatId);
+    } catch (error) {
+      console.error(`[Telegram template previews] Failed for user ${userId}:`, error);
+      await sendTelegramPlainMessage(
+        chatId,
+        "⚠️ Template previews are temporarily unavailable. Please try again in a moment.",
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
+    }
     return;
   }
 
