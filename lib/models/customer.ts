@@ -1,5 +1,6 @@
 import { getDb } from "@/lib/mongodb";
 import type { Collection } from "mongodb";
+import type { CardPhotoStyle } from "@/types/id-card";
 
 export interface CustomerDocument {
   telegramUserId: number;
@@ -8,6 +9,7 @@ export interface CustomerDocument {
   balance: number; // Admin-managed verification quota
   usedCount?: number; // Total verifications consumed
   cardTemplate?: "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
+  photoStyle?: CardPhotoStyle;
   pdfFreeTrialsGranted?: number;
   pdfFreeTrialsUsed?: number;
   pdfFreeTrialsRevoked?: number;
@@ -143,6 +145,7 @@ export async function createCustomer(
     balance: number;
     faydaApiKey?: string;
     cardTemplate?: "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
+    photoStyle?: CardPhotoStyle;
   }
 ): Promise<CustomerDocument> {
   const col = await getCustomersCollection();
@@ -161,6 +164,7 @@ export async function createCustomer(
     pdfCreditsReserved: 0,
     pdfSuccessfulExtractions: 0,
     cardTemplate: data.cardTemplate || "template1",
+    photoStyle: data.photoStyle || "color",
     createdAt: now,
     updatedAt: now,
   };
@@ -176,6 +180,7 @@ export async function updateCustomer(
     balance?: number;
     faydaApiKey?: string;
     cardTemplate?: "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
+    photoStyle?: CardPhotoStyle;
   }
 ): Promise<CustomerDocument | null> {
   customerCache.delete(telegramUserId);
@@ -193,6 +198,9 @@ export async function updateCustomer(
   }
   if (data.cardTemplate !== undefined) {
     updateFields.cardTemplate = data.cardTemplate;
+  }
+  if (data.photoStyle !== undefined) {
+    updateFields.photoStyle = data.photoStyle;
   }
 
   return col.findOneAndUpdate(
@@ -361,6 +369,18 @@ export async function updateCustomerCardTemplate(
     {
       $set: { cardTemplate, updatedAt: now },
     }
+  );
+}
+
+export async function updateCustomerPhotoStyle(
+  telegramUserId: number,
+  photoStyle: CardPhotoStyle
+): Promise<void> {
+  customerCache.delete(telegramUserId);
+  const col = await getCustomersCollection();
+  await col.updateOne(
+    { telegramUserId },
+    { $set: { photoStyle, updatedAt: new Date() } }
   );
 }
 

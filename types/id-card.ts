@@ -1,3 +1,5 @@
+export type CardPhotoStyle = "bw" | "color";
+
 export interface EthiopianIdData {
   // Personal Info
   fullNameAmharic: string;

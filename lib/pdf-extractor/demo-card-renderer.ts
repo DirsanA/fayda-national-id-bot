@@ -1,8 +1,9 @@
 import path from "path";
 import fs from "fs";
-import { createCanvas, loadImage, GlobalFonts } from "@napi-rs/canvas";
+import { createCanvas, loadImage, GlobalFonts, type Canvas } from "@napi-rs/canvas";
 import type { DemoCardData, DemoCardField } from "./demo-card-data";
 import { buildGeneratedQrPayload, generateQrCodeBuffer } from "../qr/generator";
+import type { CardPhotoStyle } from "../../types/id-card";
 
 // Register Ethiopic font matching existing lib/telegram/card-renderer.ts
 try {
@@ -265,13 +266,35 @@ function drawPanelFrame(ctx: any, x: number, y: number, title: string, subtitle:
   drawSampleWatermark(ctx, x, y, CARD_W, CARD_H);
 }
 
+function convertPhotoToGrayscale(image: any): Canvas {
+  const canvas = createCanvas(image.width, image.height);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(image, 0, 0);
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  for (let i = 0; i < imageData.data.length; i += 4) {
+    const gray = Math.round(
+      0.299 * imageData.data[i] +
+      0.587 * imageData.data[i + 1] +
+      0.114 * imageData.data[i + 2]
+    );
+    imageData.data[i] = gray;
+    imageData.data[i + 1] = gray;
+    imageData.data[i + 2] = gray;
+  }
+  ctx.putImageData(imageData, 0, 0);
+  return canvas;
+}
+
 /**
  * Renders a crisp side-by-side SAMPLE/DEMO information card preview PNG Buffer
  * using the extracted PDF data and photo, with a newly generated QR code.
  *
  * Strictly separate from official ID templates and clearly watermarked as SAMPLE/DEMO.
  */
-export async function renderDemoCardPreviewBuffer(data: DemoCardData): Promise<Buffer> {
+export async function renderDemoCardPreviewBuffer(
+  data: DemoCardData,
+  photoStyle: CardPhotoStyle = "color"
+): Promise<Buffer> {
   const canvas = createCanvas(COMBINED_W, COMBINED_H);
   const ctx = canvas.getContext("2d");
 
@@ -309,13 +332,14 @@ export async function renderDemoCardPreviewBuffer(data: DemoCardData): Promise<B
   if (data.photoBuffer) {
     try {
       const img = await loadImage(data.photoBuffer);
+      const photo = photoStyle === "bw" ? convertPhotoToGrayscale(img) : img;
       ctx.save();
       drawRoundedRect(ctx, photoX + 2, photoY + 2, photoW - 4, photoH - 4, 14);
       ctx.clip();
-      const scale = Math.max((photoW - 4) / img.width, (photoH - 4) / img.height);
-      const dw = img.width * scale;
-      const dh = img.height * scale;
-      ctx.drawImage(img, photoX + (photoW - dw) / 2, photoY + (photoH - dh) / 2, dw, dh);
+      const scale = Math.max((photoW - 4) / photo.width, (photoH - 4) / photo.height);
+      const dw = photo.width * scale;
+      const dh = photo.height * scale;
+      ctx.drawImage(photo, photoX + (photoW - dw) / 2, photoY + (photoH - dh) / 2, dw, dh);
       ctx.restore();
     } catch {
       drawMixedText(ctx, "No Photo", photoX + photoW / 2, photoY + photoH / 2, 18, {
@@ -453,5 +477,6 @@ export async function renderDemoCardPreviewBuffer(data: DemoCardData): Promise<B
     { color: "#475569", bold: true, align: "center", maxWidth: COMBINED_W - 60 }
   );
 
-  return canvas.toBuffer("image/png");
+  const outputCanvas = photoStyle === "bw" ? convertPhotoToGrayscale(canvas) : canvas;
+  return outputCanvas.toBuffer("image/png");
 }

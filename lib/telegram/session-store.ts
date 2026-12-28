@@ -3,6 +3,7 @@ import path from "path";
 import os from "os";
 
 import type { DemoCardData } from "@/lib/pdf-extractor/demo-card-data";
+import type { CardPhotoStyle } from "@/types/id-card";
 
 export type SessionState =
   | "IDLE"
@@ -30,6 +31,7 @@ export interface UserSession {
   lastRequestTime: number;
   activeRequestId?: string;
   cardTemplate?: "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
+  photoStyle?: CardPhotoStyle;
   pendingDemoCard?: DemoCardData;
   editingDemoField?: string;
 }

@@ -12,6 +12,10 @@ function callbackAckText(data: unknown): string | undefined {
     const template = data.slice("set_template:".length).toUpperCase();
     return /^TEMPLATE[1-6]$/.test(template) ? `Selected ${template}` : undefined;
   }
+  if (data.startsWith("set_photo_style:")) {
+    const style = data.slice("set_photo_style:".length);
+    return style === "color" || style === "bw" ? `Selected ${style}` : undefined;
+  }
   if (data.startsWith("demo_card:cancel")) return "Session cleared";
   if (data.startsWith("demo_card:edit")) return "Choose a field";
   if (data.startsWith("demo_card:pick:")) return "Editing field";
@@ -29,6 +33,8 @@ function operationLabel(update: any, fallback: string): string {
     "💰 Balance": "balance",
     "💰 Check Balance": "balance",
     "Upload the document": "extract_pdf",
+    "🎨 Dark / Color": "photo_style_menu",
+    "🖼 Photo Style": "photo_style_menu",
     "📄 Extract Information from PDF": "extract_pdf",
     "🎨 Card Template": "template_menu",
     "💳 Recharge (Upload Receipt)": "recharge",

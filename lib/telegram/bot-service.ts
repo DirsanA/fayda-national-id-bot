@@ -6,6 +6,7 @@ import {
   renderFrontCardBuffer,
   renderBackCardBuffer,
   renderCombinedCardBuffer,
+  BotPhotoStyle,
   CardTemplateId,
 } from "@/lib/telegram/card-renderer";
 import {
@@ -24,6 +25,7 @@ import {
   recordCustomerVerificationUsage,
   upsertCustomer,
   updateCustomerCardTemplate,
+  updateCustomerPhotoStyle,
 } from "@/lib/models/customer";
 import { getPdfEntitlementSummary } from "@/lib/models/pdf-credits";
 import { claimPdfProcessing, finalizePdfEntitlement, reservePdfEntitlement } from "@/lib/models/pdf-credits";
@@ -209,7 +211,7 @@ async function getCustomerForBalance(userId: number) {
 export const MAIN_MENU_KEYBOARD = {
   keyboard: [
     [{ text: "🪪 Print ID Card" }, { text: "💰 Balance" }],
-    [{ text: "Upload the document" }],
+    [{ text: "Upload the document" }, { text: "🎨 Dark / Color" }],
     [{ text: "🎨 Card Template" }, { text: "💳 Recharge (Upload Receipt)" }],
     [{ text: "❓ Help" }, { text: "❌ Cancel" }],
   ],
@@ -493,7 +495,10 @@ async function renderAndSendDemoCard(
       photoBuffer: demoData.photoBuffer || media?.photoBuffer,
     };
 
-    const previewBuffer = await renderDemoCardPreviewBuffer(fullData);
+    const customer = await findCustomerByTelegramId(userId).catch(() => null);
+    const session = getSession(userId, chatId);
+    const selectedPhotoStyle: BotPhotoStyle = customer?.photoStyle || session.photoStyle || "color";
+    const previewBuffer = await renderDemoCardPreviewBuffer(fullData, selectedPhotoStyle);
     const caption =
       "📄 SAMPLE / DEMO Card Preview\n" +
       `Fields Found: ${fullData.totalFieldsFound} | Conflicts: ${fullData.conflictingCount} | Missing: ${fullData.missingCount}\n` +
@@ -532,6 +537,8 @@ async function renderAndSendTemplateCardFromPdf(
     const session = getSession(userId, chatId);
     const selectedTemplate: CardTemplateId =
       customerRecord?.cardTemplate || session.cardTemplate || "template1";
+    const selectedPhotoStyle: BotPhotoStyle =
+      customerRecord?.photoStyle || session.photoStyle || "color";
 
     const media = getPendingDemoMedia(userId);
     const fullData: DemoCardData = {
@@ -554,14 +561,14 @@ async function renderAndSendTemplateCardFromPdf(
     if (!idData.dateOfExpiryEth) idData.dateOfExpiryEth = convertGregorianToEthiopian(expiryDate).formatted;
     if (!idData.dateOfExpiryGreg) idData.dateOfExpiryGreg = fmtGreg(expiryDate);
 
-    const combinedBuf = await renderCombinedCardBuffer(idData, "color", selectedTemplate);
+    const combinedBuf = await renderCombinedCardBuffer(idData, selectedPhotoStyle, selectedTemplate);
 
     const safeFin = (idData.finNumber || "card").replace(/\s+/g, "");
     const docRes = await sendTelegramDocument(
       chatId,
       combinedBuf,
       `fayda-pdf-card-${safeFin}.png`,
-      `🪪 *Card generated successfully!*\nTemplate: ${selectedTemplate.toUpperCase()}\nThank you.`
+      `🪪 *Card generated successfully!*\nTemplate: ${selectedTemplate.toUpperCase()}\nPhoto: ${selectedPhotoStyle === "bw" ? "Grayscale" : "Color"}\nThank you.`
     );
 
     if (!docRes?.ok) {
@@ -1130,6 +1137,20 @@ export async function handleTelegramUpdate(
       return;
     }
 
+    if (cbData && cbData.startsWith("set_photo_style:")) {
+      const chosen = cbData.split(":")[1] as BotPhotoStyle;
+      if (chosen === "color" || chosen === "bw") {
+        await updateCustomerPhotoStyle(cbUserId, chosen).catch(() => null);
+        updateSession(cbUserId, { photoStyle: chosen });
+        await sendTelegramMessage(
+          cbChatId,
+          `🎨 *Photo Style Updated!*\n\nYour cards will now use *${chosen === "bw" ? "Dark" : "Color"}* portrait photos.\n\nTap *🪪 Print ID Card* to generate a card.`,
+          { reply_markup: MAIN_MENU_KEYBOARD }
+        );
+      }
+      return;
+    }
+
     if (cbData && cbData.startsWith("set_template:")) {
       const chosen = cbData.split(":")[1] as CardTemplateId;
       if (["template1", "template2", "template3", "template4", "template5", "template6"].includes(chosen)) {
@@ -1287,6 +1308,41 @@ export async function handleTelegramUpdate(
         "• *❓ Help* (`/help`) - View this help message\n\n" +
         "💡 *How to Recharge:* Transfer your payment and send the payment screenshot or PDF receipt directly into this chat anytime.",
       { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+    return;
+  }
+
+    // Handle Photo Style Selection Command
+    const isPhotoStyleCmd =
+    text === "🎨 Dark / Color" ||
+    text === "🖼 Photo Style" ||
+    text === "/photo" ||
+    text === "/photostyle" ||
+    text.toLowerCase() === "photo style";
+
+    if (isPhotoStyleCmd) {
+    const customer = await findCustomerByTelegramId(userId).catch(() => null);
+    const session = getSession(userId, chatId);
+    const currentPhotoStyle: BotPhotoStyle = customer?.photoStyle || session.photoStyle || "color";
+    const photoStyleMarkup = {
+      inline_keyboard: [
+        [
+          {
+            text: `${currentPhotoStyle === "color" ? "✅ " : ""}Color`,
+            callback_data: "set_photo_style:color",
+          },
+          {
+            text: `${currentPhotoStyle === "bw" ? "✅ " : ""}Dark`,
+            callback_data: "set_photo_style:bw",
+          },
+        ],
+      ],
+    };
+
+    await sendTelegramMessage(
+      chatId,
+      `🎨 *Dark / Color Selection*\n\nCurrent style: *${currentPhotoStyle === "bw" ? "Dark" : "Color"}*\n\nChoose how the portrait photo should appear on your cards:`,
+      { reply_markup: photoStyleMarkup }
     );
     return;
   }
@@ -1706,8 +1762,9 @@ export async function handleTelegramUpdate(
 
           // Render single combined card image using customer's selected template
           const selectedTemplate: CardTemplateId = customerRecord?.cardTemplate || session.cardTemplate || "template1";
-          console.log(`[Bot] Rendering combined side-by-side card buffer (Color, Template: ${selectedTemplate})...`);
-          const combinedBuf = await renderCombinedCardBuffer(idData, "color", selectedTemplate);
+          const selectedPhotoStyle: BotPhotoStyle = customerRecord?.photoStyle || session.photoStyle || "color";
+          console.log(`[Bot] Rendering combined side-by-side card buffer (${selectedPhotoStyle}, Template: ${selectedTemplate})...`);
+          const combinedBuf = await renderCombinedCardBuffer(idData, selectedPhotoStyle, selectedTemplate);
           console.log(`[Bot] Combined card buffer generated: ${combinedBuf.length} bytes`);
 
           // Send high-resolution combined PNG directly as a downloadable document

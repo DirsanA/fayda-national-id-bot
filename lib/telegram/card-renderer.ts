@@ -1,7 +1,7 @@
 import path from "path";
 import fs from "fs";
 import { createCanvas, loadImage, GlobalFonts, Image } from "@napi-rs/canvas";
-import type { EthiopianIdData } from "@/types/id-card";
+import type { CardPhotoStyle, EthiopianIdData } from "@/types/id-card";
 import { formatGregorianDate } from "@/lib/pdf/generate-landscape";
 import {
   buildGeneratedQrPayload,
@@ -776,7 +776,7 @@ const TEMPLATE_CONFIG: Record<CardTemplateId, { front: string; back: string }> =
   },
   template6: {
     front: "front6.png",
-    back: "back2.png",
+    back: "back6.png",
   },
 };
 
@@ -874,7 +874,7 @@ function convertServerImageToGrayscale(img: any): any {
   return c;
 }
 
-export type BotPhotoStyle = "bw" | "color";
+export type BotPhotoStyle = CardPhotoStyle;
 
 export async function renderFrontCardCanvas(
   data: EthiopianIdData,
@@ -1402,7 +1402,7 @@ export async function renderBackCardCanvas(
     ctx.textAlign = "left";
 
     if (isT56) {
-      // Crisp, bold, balanced typography for Templates 5 & 6 shared back2.png
+      // Crisp, bold, balanced typography for Templates 5 & 6.
       drawSmartBoldText(ctx, data.phoneNumber, backTextX, 84, 24, { color: backInk, maxWidth: backTextMaxWidth });
 
       drawSmartBoldText(ctx, "(በተገለጠው መሰረት / Self Declared)", backTextX, 147, 14.5, {
@@ -1528,6 +1528,10 @@ export async function renderCombinedCardBuffer(
   // Back card on the right (x=CANVAS_WIDTH + GAP_PX, y=0)
   ctx.drawImage(backCanvas, CANVAS_WIDTH + GAP_PX, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
 
-  return combinedCanvas.toBuffer("image/png");
+  const outputCanvas = photoStyle === "bw"
+    ? convertServerImageToGrayscale(combinedCanvas)
+    : combinedCanvas;
+
+  return outputCanvas.toBuffer("image/png");
 }
 
