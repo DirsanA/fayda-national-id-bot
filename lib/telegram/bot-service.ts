@@ -28,6 +28,7 @@ import {
   updateCustomerPhotoStyle,
 } from "@/lib/models/customer";
 import { getPdfEntitlementSummary } from "@/lib/models/pdf-credits";
+import type { EthiopianIdData } from "@/types/id-card";
 import { claimPdfProcessing, finalizePdfEntitlement, reservePdfEntitlement } from "@/lib/models/pdf-credits";
 import {
   downloadTelegramDocumentToBuffer,
@@ -588,6 +589,80 @@ async function renderAndSendTemplateCardFromPdf(
     );
     return false;
   }
+}
+
+const TEMPLATE_PREVIEW_IDS: CardTemplateId[] = [
+  "template1",
+  "template2",
+  "template3",
+  "template4",
+  "template5",
+  "template6",
+];
+
+function buildTemplatePreviewData(): EthiopianIdData {
+  return {
+    fullNameAmharic: "ተስታ ተስታ ተስታ",
+    fullNameEnglish: "Test Test Test",
+    dateOfBirthEth: "14/12/1993",
+    dateOfBirthGreg: "20/Aug/2001",
+    sexAmharic: "ወንድ",
+    sexEnglish: "Male",
+    dateOfExpiryEth: "2026/07/29",
+    dateOfExpiryGreg: "2034/Apr/07",
+    dateOfIssueEth: "2016/07/29",
+    dateOfIssueGreg: "2024/Apr/17",
+    fanNumber: "2712 4655 6587 5260",
+    finNumber: "1234 1234 1234",
+    serialNumber: "6372383",
+    phoneNumber: "0900000000",
+    nationalityAmharic: "ኢትዮጵያዊ",
+    nationalityEnglish: "Ethiopian",
+    regionAmharic: "አዲስ አበባ",
+    regionEnglish: "Addis Ababa",
+    subcityAmharic: "ቂርቆስ",
+    subcityEnglish: "Kirkos",
+    woredaAmharic: "ወረዳ 11",
+    woredaEnglish: "Woreda 11",
+    photoUrl: "/assets/manphoto.png",
+    qrCodeUrl: "",
+  };
+}
+
+async function sendTemplatePreviewSelection(
+  chatId: number
+) {
+  const previewData = buildTemplatePreviewData();
+  await sendTelegramAction(chatId, "upload_photo");
+
+  for (let i = 0; i < TEMPLATE_PREVIEW_IDS.length; i++) {
+    const templateId = TEMPLATE_PREVIEW_IDS[i];
+    const previewBuffer = await renderCombinedCardBuffer(
+      previewData,
+      "color",
+      templateId
+    );
+    await sendTelegramPhoto(chatId, previewBuffer, `${templateId}-preview.png`, `Template: ${i + 1}`);
+  }
+
+  await sendTelegramMessage(chatId, "Please choose a background template:", {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "1", callback_data: "set_template:template1" },
+          { text: "2", callback_data: "set_template:template2" },
+        ],
+        [
+          { text: "3", callback_data: "set_template:template3" },
+          { text: "4", callback_data: "set_template:template4" },
+        ],
+        [
+          { text: "5", callback_data: "set_template:template5" },
+          { text: "6", callback_data: "set_template:template6" },
+        ],
+      ],
+    },
+  });
 }
 
 // Low-level Telegram API helper: editMessageText (for updating loading messages in-place)
@@ -1355,65 +1430,7 @@ export async function handleTelegramUpdate(
     text.toLowerCase() === "template";
 
     if (isTemplateCmd) {
-    const customer = await findCustomerByTelegramId(userId).catch(() => null);
-    const session = getSession(userId, chatId);
-    const currentTemplate = customer?.cardTemplate || session.cardTemplate || "template1";
-
-    const templateNames: Record<string, string> = {
-      template1: "Template 1 (Classic Standard)",
-      template2: "Template 2 (Modern Blue Header)",
-      template3: "Template 3 (Minimal)",
-      template4: "Template 4 (Custom Front 4)",
-      template5: "Template 5 (Custom Front 5)",
-      template6: "Template 6 (Custom Front 6)",
-    };
-
-    const templateMarkup = {
-      inline_keyboard: [
-        [
-          {
-            text: `${currentTemplate === "template1" ? "✅ " : ""}1. Classic Standard`,
-            callback_data: "set_template:template1",
-          },
-        ],
-        [
-          {
-            text: `${currentTemplate === "template2" ? "✅ " : ""}2. Modern Blue`,
-            callback_data: "set_template:template2",
-          },
-        ],
-        [
-          {
-            text: `${currentTemplate === "template3" ? "✅ " : ""}3. Minimal`,
-            callback_data: "set_template:template3",
-          },
-        ],
-        [
-          {
-            text: `${currentTemplate === "template4" ? "✅ " : ""}4. Template 4`,
-            callback_data: "set_template:template4",
-          },
-        ],
-        [
-          {
-            text: `${currentTemplate === "template5" ? "✅ " : ""}5. Template 5`,
-            callback_data: "set_template:template5",
-          },
-        ],
-        [
-          {
-            text: `${currentTemplate === "template6" ? "✅ " : ""}6. Template 6`,
-            callback_data: "set_template:template6",
-          },
-        ],
-      ],
-    };
-
-    await sendTelegramMessage(
-      chatId,
-      `🎨 *Card Template Selection*\n\nCurrent layout: *${templateNames[currentTemplate] || "Template 1"}*\n\nSelect which template you'd like to use for your printed ID cards:`,
-      { reply_markup: templateMarkup }
-    );
+    await sendTemplatePreviewSelection(chatId);
     return;
   }
 
