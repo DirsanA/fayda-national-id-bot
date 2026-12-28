@@ -17,7 +17,7 @@ function adminPassword() {
 }
 
 export function isAdminAuthConfigured() {
-  return true;
+  return Boolean(adminSecret() && adminUsername() && adminPassword());
 }
 
 function signature(expiresAt: string, secret: string) {

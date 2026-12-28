@@ -1,5 +1,6 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { handleTelegramUpdate, startTelegramLoading } from "@/lib/telegram/bot-service";
+import { claimTelegramUpdate } from "@/lib/models/telegram-update";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -54,6 +55,21 @@ export async function POST(req: NextRequest) {
     const secretTokenHeader = req.headers.get("x-telegram-bot-api-secret-token");
     const configuredSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || "").trim();
 
+    if (process.env.NODE_ENV === "production" && !configuredSecret) {
+      console.error("[Telegram Webhook] TELEGRAM_WEBHOOK_SECRET is required in production.");
+      return NextResponse.json({ success: false, message: "Webhook is not configured." }, { status: 503 });
+    }
+
+    const missingProductionConfig = [
+      ["TELEGRAM_BOT_TOKEN", process.env.TELEGRAM_BOT_TOKEN],
+      ["FAYDA_API_KEY", process.env.FAYDA_API_KEY],
+      ["MONGODB_URI/db_url", process.env.MONGODB_URI || process.env.db_url],
+    ].filter(([, value]) => !String(value || "").trim()).map(([name]) => name);
+    if (process.env.NODE_ENV === "production" && missingProductionConfig.length > 0) {
+      console.error(`[Telegram Webhook] Missing production configuration: ${missingProductionConfig.join(", ")}`);
+      return NextResponse.json({ success: false, message: "Service is not configured." }, { status: 503 });
+    }
+
     // Verify secret token if configured
     if (configuredSecret && secretTokenHeader !== configuredSecret) {
       console.warn(
@@ -78,6 +94,18 @@ export async function POST(req: NextRequest) {
       // Clean set if it grows over 5,000 entries
       if (processedUpdates.size > 5000) {
         processedUpdates.clear();
+      }
+
+      try {
+        const claimed = await Promise.race([
+          claimTelegramUpdate(updateId),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+        ]);
+        if (claimed === false) return NextResponse.json({ ok: true });
+        // A temporary MongoDB outage falls back to the local update set. The
+        // webhook remains responsive and can be retried after the outage.
+      } catch (error) {
+        console.error("[Telegram Webhook] Durable update claim failed; using local dedupe:", error);
       }
     }
 

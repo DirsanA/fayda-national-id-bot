@@ -11,6 +11,7 @@ import {
 } from "@/lib/telegram/card-renderer";
 import {
   getSession,
+  hydrateSession,
   updateSession,
   clearSessionData,
   checkRateLimit,
@@ -419,8 +420,11 @@ async function handlePdfExtractionUpload(
     const result = await extractPdfDocument(pdfBuffer, {
       fileName,
       maxBytes: MAX_PDF_BYTES,
-      maxPages: 20,
-      maxOcrPages: 10,
+      // Keep worst-case OCR work inside Vercel Hobby's 300-second function
+      // window. Digital PDFs still process all pages up to this limit; OCR is
+      // reserved for the first four scanned pages.
+      maxPages: 12,
+      maxOcrPages: 4,
       enableOcr: true,
       enableMediaExtraction: true,
     });
@@ -1245,14 +1249,27 @@ async function requestFaydaOtp(fanNumber: string, apiKey?: string) {
   }
   const cleanedFan = fanNumber.replace(/\s+/g, "");
 
-  const res = await fetch(`${FAYDA_BASE_URL}/send-otp`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": effectiveKey,
-    },
-    body: JSON.stringify({ fanNumber: cleanedFan }),
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 45_000);
+  let res: Response;
+  try {
+    res = await fetch(`${FAYDA_BASE_URL}/send-otp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": effectiveKey,
+      },
+      body: JSON.stringify({ fanNumber: cleanedFan }),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new Error("Fayda OTP request timed out. Please try again.");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   const data = await res.json().catch(() => null);
   if (!res.ok) {
@@ -1455,6 +1472,13 @@ export async function handleTelegramUpdate(
   const stopLoading = existingStopLoading || await startTelegramLoading(update);
 
   try {
+    const incoming = update?.message || update?.edited_message || update?.callback_query?.message;
+    const incomingUserId = update?.callback_query?.from?.id || incoming?.from?.id || incoming?.chat?.id;
+    const incomingChatId = incoming?.chat?.id;
+    if (typeof incomingUserId === "number" && typeof incomingChatId === "number") {
+      await hydrateSession(incomingUserId, incomingChatId);
+    }
+
     // Support callback queries (e.g. from inline keyboard for template selection)
     if (update?.callback_query) {
     const cb = update.callback_query;

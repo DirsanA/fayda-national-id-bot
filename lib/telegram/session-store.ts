@@ -4,6 +4,7 @@ import os from "os";
 
 import type { DemoCardData } from "@/lib/pdf-extractor/demo-card-data";
 import type { CardPhotoStyle, EthiopianIdData } from "@/types/id-card";
+import { loadTelegramSession, saveTelegramSession } from "@/lib/models/telegram-session";
 
 export type SessionState =
   | "IDLE"
@@ -141,6 +142,37 @@ if (!globalForSessions.inMemorySessions) {
   globalForSessions.inMemorySessions = loadSessions();
 }
 const inMemorySessions = globalForSessions.inMemorySessions;
+const persistenceQueue = new Map<number, Promise<void>>();
+
+function queuePersistentSession(session: UserSession) {
+  const previous = persistenceQueue.get(session.userId) || Promise.resolve();
+  const next = previous
+    .catch(() => undefined)
+    .then(() => saveTelegramSession(session))
+    .catch(() => undefined);
+  persistenceQueue.set(session.userId, next);
+  void next.finally(() => {
+    if (persistenceQueue.get(session.userId) === next) persistenceQueue.delete(session.userId);
+  });
+}
+
+export async function hydrateSession(userId: number, chatId: number): Promise<UserSession> {
+  try {
+    const local = inMemorySessions.get(userId);
+    const remote = await loadTelegramSession(userId);
+    if (local && (!remote || local.updatedAt >= remote.updatedAt)) {
+      return local;
+    }
+    if (remote && Date.now() - remote.updatedAt <= SESSION_TTL_MS) {
+      const hydrated = { ...remote, chatId, updatedAt: Date.now() };
+      inMemorySessions.set(userId, hydrated);
+      return hydrated;
+    }
+  } catch {
+    // Local memory/file fallback keeps development usable if MongoDB is down.
+  }
+  return getSession(userId, chatId);
+}
 
 function saveSessionsNow() {
   try {
@@ -210,6 +242,7 @@ export function updateSession(userId: number, partial: Partial<UserSession>): Us
   };
 
   inMemorySessions.set(userId, updated);
+  queuePersistentSession(updated);
 
   // For critical OTP state transitions, save immediately to disk so hot-reloads or restarts never lose OTP state
   if (
@@ -245,6 +278,7 @@ export function clearSessionData(userId: number) {
     delete session.pendingDemoCard;
     delete session.editingDemoField;
     session.updatedAt = Date.now();
+    queuePersistentSession(session);
     scheduleSaveSessions();
   }
 }

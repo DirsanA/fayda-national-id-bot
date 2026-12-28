@@ -10,7 +10,7 @@ import type {
   QualityReport,
 } from "./types";
 import { DEFAULT_MAX_PDF_BYTES } from "./types";
-import { processPdfBuffer, type PdfProcessOptions } from "./pdf-processor";
+import { processPdfBuffer, isValidPdfBuffer, type PdfProcessOptions } from "./pdf-processor";
 import { extractFieldCandidates } from "./field-extractor";
 import { validateAndBuildReport } from "./validator";
 import { formatTelegramReport, splitReportForTelegram } from "./formatter";
@@ -178,11 +178,20 @@ export async function downloadTelegramDocumentToBuffer(
   maxBytes = DEFAULT_MAX_PDF_BYTES
 ): Promise<Buffer> {
   const telegramBase = "https://api.telegram.org";
+  const fetchTelegramWithTimeout = async (url: string, timeoutMs: number) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { method: "GET", signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   // Step 1: Resolve file_path via Telegram getFile
-  const metaRes = await fetch(
+  const metaRes = await fetchTelegramWithTimeout(
     `${telegramBase}/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
-    { method: "GET" }
+    30_000
   );
   const metaJson = await metaRes.json().catch(() => null);
   if (!metaRes.ok || !metaJson?.ok || !metaJson?.result?.file_path) {
@@ -206,9 +215,10 @@ export async function downloadTelegramDocumentToBuffer(
   const tempFile = path.join(requestDir, "upload.pdf");
 
   try {
-    const fileRes = await fetch(`${telegramBase}/file/bot${botToken}/${filePath}`, {
-      method: "GET",
-    });
+    const fileRes = await fetchTelegramWithTimeout(
+      `${telegramBase}/file/bot${botToken}/${filePath}`,
+      60_000
+    );
     if (!fileRes.ok) {
       throw new Error(`Failed to download file from Telegram (HTTP ${fileRes.status}).`);
     }
@@ -221,6 +231,9 @@ export async function downloadTelegramDocumentToBuffer(
 
     fs.mkdirSync(requestDir, { recursive: true });
     const buffer = Buffer.from(arrayBuf);
+    if (!isValidPdfBuffer(buffer)) {
+      throw new Error("Telegram returned a file that is not a valid PDF document.");
+    }
     fs.writeFileSync(tempFile, buffer);
 
     // Read back from temp file to confirm write integrity, then delete immediately in finally
