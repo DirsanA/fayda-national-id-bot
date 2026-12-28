@@ -150,6 +150,8 @@ function drawSmartBoldText(
     latinStroke?: number;
     latinFont?: string;
     align?: "left" | "center" | "right";
+    maxWidth?: number;
+    minSize?: number;
   } = {}
 ): number {
   if (!text) return 0;
@@ -159,16 +161,31 @@ function drawSmartBoldText(
     latinStroke = 0,
     latinFont = "Arial, sans-serif",
     align = "left",
+    maxWidth,
+    minSize = 10,
   } = options;
 
   const segments = text.split(ETHIOPIC_RUN_RE).filter((s) => s.length > 0);
-  const measureSegment = (seg: string) => {
-    const isEth = /[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]/.test(seg);
-    ctx.font = isEth
-      ? `bold ${size}px NotoSansEthiopic, ${latinFont}`
-      : `bold ${size}px ${latinFont}`;
-    return { seg, isEth, width: ctx.measureText(seg).width };
+  const measureAt = (fontSize: number) => {
+    const measured = segments.map((seg) => {
+      const isEth = /[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]/.test(seg);
+      ctx.font = isEth
+        ? `bold ${fontSize}px NotoSansEthiopic, ${latinFont}`
+        : `bold ${fontSize}px ${latinFont}`;
+      return { seg, isEth, width: ctx.measureText(seg).width };
+    });
+    return {
+      measured,
+      totalWidth: measured.reduce((sum, m) => sum + m.width, 0),
+    };
   };
+
+  let effectiveSize = size;
+  let layout = measureAt(effectiveSize);
+  while (maxWidth && layout.totalWidth > maxWidth && effectiveSize > minSize) {
+    effectiveSize = Math.max(minSize, effectiveSize - 0.5);
+    layout = measureAt(effectiveSize);
+  }
 
   ctx.save();
   ctx.textAlign = "left";
@@ -177,14 +194,14 @@ function drawSmartBoldText(
   ctx.lineJoin = "round";
   ctx.miterLimit = 2;
 
-  const measured = segments.map(measureSegment);
-  const totalWidth = measured.reduce((sum, m) => sum + m.width, 0);
+  const measured = layout.measured;
+  const totalWidth = layout.totalWidth;
   let currX = align === "center" ? x - totalWidth / 2 : align === "right" ? x - totalWidth : x;
 
   for (const m of measured) {
     ctx.font = m.isEth
-      ? `bold ${size}px NotoSansEthiopic, ${latinFont}`
-      : `bold ${size}px ${latinFont}`;
+      ? `bold ${effectiveSize}px NotoSansEthiopic, ${latinFont}`
+      : `bold ${effectiveSize}px ${latinFont}`;
     if (m.isEth && ethStroke > 0) {
       ctx.lineWidth = ethStroke;
       ctx.strokeText(m.seg, currX, y);
@@ -1237,7 +1254,7 @@ export async function renderFrontCardCanvas(
   // 5. Vertical issue date on left margin
   if (templateId === "template5" || templateId === "template6") {
     const isT6 = templateId === "template6";
-    const issueSize = isT6 ? 18 : 17;
+    const issueSize = 21;
     const issueEth = (data.dateOfIssueEth || "").trim();
     const issueGreg = (formatGregorianDate(data.dateOfIssueGreg) || "").trim();
     const issueLabelColor = isT6 ? "#3B2F1E" : "#B87A1E";
@@ -1290,18 +1307,18 @@ export async function renderFrontCardCanvas(
     ctx.save();
     ctx.translate(38, 605);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = "bold 17px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = "bold 21px NotoSansEthiopic, Arial, sans-serif";
     ctx.fillStyle = "#C68932";
     ctx.fillText("የተሰጠበት ቀን: ", 0, 0);
     const w1 = ctx.measureText("የተሰጠበት ቀን: ").width;
 
     ctx.fillStyle = "#020617";
-    ctx.font = "bold 17px Arial, sans-serif";
+    ctx.font = "bold 21px Arial, sans-serif";
     ctx.fillText(data.dateOfIssueEth, w1, 0);
     const w2 = w1 + ctx.measureText(data.dateOfIssueEth).width;
 
     ctx.fillStyle = "#C68932";
-    ctx.font = "bold 17px Arial, sans-serif";
+    ctx.font = "bold 21px Arial, sans-serif";
     ctx.fillText("   Date of Issue: ", w2, 0);
     const w3 = w2 + ctx.measureText("   Date of Issue: ").width;
 
@@ -1350,26 +1367,15 @@ export async function renderBackCardCanvas(
   if (templateId === "template1" || templateId === "template3" || templateId === "template4") {
     ctx.fillStyle = "#020617";
     ctx.textAlign = "left";
-    ctx.font = "bold 25px Arial, sans-serif";
-    ctx.fillText(data.phoneNumber, 40, 110);
-
-    ctx.font = "bold 23px NotoSansEthiopic, Arial, sans-serif";
-    ctx.fillText(`${data.nationalityAmharic} | ${data.nationalityEnglish}`, 40, 194);
-
-    ctx.font = "bold 21px NotoSansEthiopic, Arial, sans-serif";
-    ctx.fillText(data.regionAmharic, 40, 258);
-    ctx.font = "bold 21px Arial, sans-serif";
-    ctx.fillText(data.regionEnglish, 40, 293);
-
-    ctx.font = "bold 21px NotoSansEthiopic, Arial, sans-serif";
-    ctx.fillText(data.subcityAmharic, 40, 330);
-    ctx.font = "bold 21px Arial, sans-serif";
-    ctx.fillText(data.subcityEnglish, 40, 359);
-
-    ctx.font = "bold 21px NotoSansEthiopic, Arial, sans-serif";
-    ctx.fillText(data.woredaAmharic, 40, 395);
-    ctx.font = "bold 21px Arial, sans-serif";
-    ctx.fillText(data.woredaEnglish, 40, 430);
+    const backTextMaxWidth = 390;
+    drawSmartBoldText(ctx, data.phoneNumber, 40, 110, 25, { color: "#020617", maxWidth: backTextMaxWidth });
+    drawSmartBoldText(ctx, `${data.nationalityAmharic} | ${data.nationalityEnglish}`, 40, 194, 23, { color: "#020617", maxWidth: backTextMaxWidth });
+    drawSmartBoldText(ctx, data.regionAmharic, 40, 258, 21, { color: "#020617", maxWidth: backTextMaxWidth });
+    drawSmartBoldText(ctx, data.regionEnglish, 40, 293, 21, { color: "#020617", maxWidth: backTextMaxWidth });
+    drawSmartBoldText(ctx, data.subcityAmharic, 40, 330, 21, { color: "#020617", maxWidth: backTextMaxWidth });
+    drawSmartBoldText(ctx, data.subcityEnglish, 40, 359, 21, { color: "#020617", maxWidth: backTextMaxWidth });
+    drawSmartBoldText(ctx, data.woredaAmharic, 40, 395, 21, { color: "#020617", maxWidth: backTextMaxWidth });
+    drawSmartBoldText(ctx, data.woredaEnglish, 40, 430, 21, { color: "#020617", maxWidth: backTextMaxWidth });
 
     // FIN Number inside FIN box
     ctx.fillStyle = "#020617";
@@ -1391,12 +1397,13 @@ export async function renderBackCardCanvas(
     const backTextX = 60;
     const isT56 = templateId === "template5" || templateId === "template6";
     const backInk = isT56 ? "#020617" : textColor;
+    const backTextMaxWidth = 360;
     ctx.fillStyle = backInk;
     ctx.textAlign = "left";
 
     if (isT56) {
       // Crisp, bold, balanced typography for Templates 5 & 6 shared back2.png
-      drawSmartBoldText(ctx, data.phoneNumber, backTextX, 84, 24, { color: backInk });
+      drawSmartBoldText(ctx, data.phoneNumber, backTextX, 84, 24, { color: backInk, maxWidth: backTextMaxWidth });
 
       drawSmartBoldText(ctx, "(በተገለጠው መሰረት / Self Declared)", backTextX, 147, 14.5, {
         color: "#0F172A",
@@ -1404,18 +1411,17 @@ export async function renderBackCardCanvas(
       });
 
       // Paired address hierarchy: 29px within each Amharic/English pair, 34px between groups
-      drawSmartBoldText(ctx, data.regionAmharic, backTextX, 247, 21, { color: backInk });
-      drawSmartBoldText(ctx, data.regionEnglish, backTextX, 276, 20, { color: backInk });
+      drawSmartBoldText(ctx, data.regionAmharic, backTextX, 247, 21, { color: backInk, maxWidth: backTextMaxWidth });
+      drawSmartBoldText(ctx, data.regionEnglish, backTextX, 276, 20, { color: backInk, maxWidth: backTextMaxWidth });
 
-      drawSmartBoldText(ctx, data.subcityAmharic, backTextX, 310, 21, { color: backInk });
-      drawSmartBoldText(ctx, data.subcityEnglish, backTextX, 339, 20, { color: backInk });
+      drawSmartBoldText(ctx, data.subcityAmharic, backTextX, 310, 21, { color: backInk, maxWidth: backTextMaxWidth });
+      drawSmartBoldText(ctx, data.subcityEnglish, backTextX, 339, 20, { color: backInk, maxWidth: backTextMaxWidth });
 
-      drawSmartBoldText(ctx, data.woredaAmharic, backTextX, 373, 21, { color: backInk });
-      drawSmartBoldText(ctx, data.woredaEnglish, backTextX, 402, 20, { color: backInk });
+      drawSmartBoldText(ctx, data.woredaAmharic, backTextX, 373, 21, { color: backInk, maxWidth: backTextMaxWidth });
+      drawSmartBoldText(ctx, data.woredaEnglish, backTextX, 402, 20, { color: backInk, maxWidth: backTextMaxWidth });
     } else {
       // Phone Number (Label is at y ≈ 38)
-      ctx.font = "23px Arial, sans-serif";
-      ctx.fillText(data.phoneNumber, backTextX, 82);
+      drawSmartBoldText(ctx, data.phoneNumber, backTextX, 82, 23, { color: backInk, maxWidth: backTextMaxWidth });
 
       // FONT CLARITY: Sharp, high-contrast font ensuring "(በተገለጠው መሰረት / Self Declared)"
       // is visible and uses the correct Ge'ez "ጠ" character (\u1320)!
@@ -1424,20 +1430,12 @@ export async function renderBackCardCanvas(
 
       // Stack the Address labels and values with equal vertical spacing (28px step),
       // ensuring the final line has ample padding (>125px) above the footer.
-      ctx.font = "19px NotoSansEthiopic, Arial, sans-serif";
-      ctx.fillText(data.regionAmharic, backTextX, 246);
-      ctx.font = "19px Arial, sans-serif";
-      ctx.fillText(data.regionEnglish, backTextX, 274);
-
-      ctx.font = "19px NotoSansEthiopic, Arial, sans-serif";
-      ctx.fillText(data.subcityAmharic, backTextX, 302);
-      ctx.font = "19px Arial, sans-serif";
-      ctx.fillText(data.subcityEnglish, backTextX, 330);
-
-      ctx.font = "19px NotoSansEthiopic, Arial, sans-serif";
-      ctx.fillText(data.woredaAmharic, backTextX, 358);
-      ctx.font = "19px Arial, sans-serif";
-      ctx.fillText(data.woredaEnglish, backTextX, 386);
+      drawSmartBoldText(ctx, data.regionAmharic, backTextX, 246, 19, { color: backInk, maxWidth: backTextMaxWidth });
+      drawSmartBoldText(ctx, data.regionEnglish, backTextX, 274, 19, { color: backInk, maxWidth: backTextMaxWidth });
+      drawSmartBoldText(ctx, data.subcityAmharic, backTextX, 302, 19, { color: backInk, maxWidth: backTextMaxWidth });
+      drawSmartBoldText(ctx, data.subcityEnglish, backTextX, 330, 19, { color: backInk, maxWidth: backTextMaxWidth });
+      drawSmartBoldText(ctx, data.woredaAmharic, backTextX, 358, 19, { color: backInk, maxWidth: backTextMaxWidth });
+      drawSmartBoldText(ctx, data.woredaEnglish, backTextX, 386, 19, { color: backInk, maxWidth: backTextMaxWidth });
     }
 
     // CENTER FIN: Vertically and horizontally center numeric string inside its white box,

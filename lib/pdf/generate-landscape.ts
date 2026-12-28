@@ -26,6 +26,24 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+function drawFittedBoldText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  size: number,
+  maxWidth: number,
+  fontFamily: string
+) {
+  let effectiveSize = size;
+  ctx.font = `bold ${effectiveSize}px ${fontFamily}`;
+  while (ctx.measureText(text).width > maxWidth && effectiveSize > 10) {
+    effectiveSize = Math.max(10, effectiveSize - 0.5);
+    ctx.font = `bold ${effectiveSize}px ${fontFamily}`;
+  }
+  ctx.fillText(text, x, y);
+}
+
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -331,18 +349,18 @@ export async function renderFrontCardToCanvas(data: EthiopianIdData): Promise<HT
   ctx.save();
   ctx.translate(38, 605);
   ctx.rotate(-Math.PI / 2);
-  ctx.font = "bold 17px 'Noto Sans Ethiopic', sans-serif";
+  ctx.font = "bold 21px 'Noto Sans Ethiopic', sans-serif";
   ctx.fillStyle = "#C68932";
   ctx.fillText("የተሰጠበት ቀን: ", 0, 0);
   const w1 = ctx.measureText("የተሰጠበት ቀን: ").width;
 
   ctx.fillStyle = "#020617";
-  ctx.font = "bold 17px 'Inter', sans-serif";
+  ctx.font = "bold 21px 'Inter', sans-serif";
   ctx.fillText(data.dateOfIssueEth, w1, 0);
   const w2 = w1 + ctx.measureText(data.dateOfIssueEth).width;
 
   ctx.fillStyle = "#C68932";
-  ctx.font = "bold 17px 'Inter', sans-serif";
+  ctx.font = "bold 21px 'Inter', sans-serif";
   ctx.fillText("   Date of Issue: ", w2, 0);
   const w3 = w2 + ctx.measureText("   Date of Issue: ").width;
 
@@ -372,26 +390,15 @@ export async function renderBackCardToCanvas(data: EthiopianIdData): Promise<HTM
 
   // 2. Draw extracted text on Left
   ctx.fillStyle = "#020617";
-  ctx.font = "bold 25px 'Inter', sans-serif";
-  ctx.fillText(data.phoneNumber, 40, 110);
-
-  ctx.font = "bold 23px 'Noto Sans Ethiopic', 'Inter', sans-serif";
-  ctx.fillText(`${data.nationalityAmharic} | ${data.nationalityEnglish}`, 40, 194);
-
-  ctx.font = "bold 21px 'Noto Sans Ethiopic', sans-serif";
-  ctx.fillText(data.regionAmharic, 40, 258);
-  ctx.font = "bold 21px 'Inter', sans-serif";
-  ctx.fillText(data.regionEnglish, 40, 293);
-
-  ctx.font = "bold 21px 'Noto Sans Ethiopic', sans-serif";
-  ctx.fillText(data.subcityAmharic, 40, 330);
-  ctx.font = "bold 21px 'Inter', sans-serif";
-  ctx.fillText(data.subcityEnglish, 40, 359);
-
-  ctx.font = "bold 21px 'Noto Sans Ethiopic', sans-serif";
-  ctx.fillText(data.woredaAmharic, 40, 395);
-  ctx.font = "bold 21px 'Inter', sans-serif";
-  ctx.fillText(data.woredaEnglish, 40, 430);
+  const backTextMaxWidth = 390;
+  drawFittedBoldText(ctx, data.phoneNumber, 40, 110, 25, backTextMaxWidth, "'Inter', sans-serif");
+  drawFittedBoldText(ctx, `${data.nationalityAmharic} | ${data.nationalityEnglish}`, 40, 194, 23, backTextMaxWidth, "'Noto Sans Ethiopic', 'Inter', sans-serif");
+  drawFittedBoldText(ctx, data.regionAmharic, 40, 258, 21, backTextMaxWidth, "'Noto Sans Ethiopic', sans-serif");
+  drawFittedBoldText(ctx, data.regionEnglish, 40, 293, 21, backTextMaxWidth, "'Inter', sans-serif");
+  drawFittedBoldText(ctx, data.subcityAmharic, 40, 330, 21, backTextMaxWidth, "'Noto Sans Ethiopic', sans-serif");
+  drawFittedBoldText(ctx, data.subcityEnglish, 40, 359, 21, backTextMaxWidth, "'Inter', sans-serif");
+  drawFittedBoldText(ctx, data.woredaAmharic, 40, 395, 21, backTextMaxWidth, "'Noto Sans Ethiopic', sans-serif");
+  drawFittedBoldText(ctx, data.woredaEnglish, 40, 430, 21, backTextMaxWidth, "'Inter', sans-serif");
 
   // 3. Draw FIN digits inside the bottom-left white FIN box
   ctx.fillStyle = "#020617";
