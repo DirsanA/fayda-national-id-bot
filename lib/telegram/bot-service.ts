@@ -774,6 +774,96 @@ async function sendTemplatePreviewSelection(
   });
 }
 
+async function renderAndDeliverVerifiedCard(
+  userId: number,
+  chatId: number,
+  idData: EthiopianIdData
+): Promise<void> {
+  const session = getSession(userId, chatId);
+  const selectedTemplate: CardTemplateId = session.cardTemplate || "template1";
+  const selectedPhotoStyle: BotPhotoStyle = session.photoStyle || "color";
+  let actionType: "typing" | "upload_document" = "upload_document";
+  const actionTimer = setInterval(() => {
+    sendTelegramAction(chatId, actionType).catch(() => {});
+  }, 4500);
+
+  try {
+    await sendTelegramAction(chatId, actionType);
+    await sendTelegramMessage(
+      chatId,
+      `✅ Template ${selectedTemplate.replace("template", "")} and ${selectedPhotoStyle === "bw" ? "Dark" : "Color"} selected. Generating your card...`
+    );
+
+    const combinedBuf = await renderCombinedCardBuffer(idData, selectedPhotoStyle, selectedTemplate);
+    const docRes = await sendTelegramDocument(
+      chatId,
+      combinedBuf,
+      `fayda-id-card-${idData.finNumber || "card"}.png`,
+      `🪪 *Ethiopian National ID Card (Front & Back)*\n👤 *${idData.fullNameEnglish}* (${idData.fullNameAmharic})\nFIN: \`${idData.finNumber || "N/A"}\`\n\n✅ _High-resolution (300 DPI) print-ready file. Zero document margins._`
+    );
+
+    if (!docRes?.ok) {
+      clearSessionData(userId);
+      await sendTelegramMessage(
+        chatId,
+        "Card generated, but delivery failed. The OTP was already used, so you were NOT charged. Please tap Print ID Card to start again.",
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
+      return;
+    }
+
+    const updatedCustomer = await recordCustomerVerificationUsage(userId);
+    const remainingPoints = updatedCustomer && typeof updatedCustomer.balance === "number"
+      ? updatedCustomer.balance
+      : 0;
+    clearSessionData(userId);
+    await sendTelegramMessage(
+      chatId,
+      `🎉 *All done!* Your ID card has been delivered.\n💰 Remaining verifications: *${remainingPoints}*\n\nTap *🪪 Print ID Card* if you need to verify another ID.`,
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+  } catch (error) {
+    console.error(`[Bot] Delayed card rendering failed for user ${userId}:`, error);
+    clearSessionData(userId);
+    await sendTelegramMessage(
+      chatId,
+      "⚠️ We verified your OTP, but card generation failed. You were not charged. Please start Print ID Card again.",
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+  } finally {
+    clearInterval(actionTimer);
+  }
+}
+
+async function startCardSetupFlow(
+  userId: number,
+  chatId: number,
+  flow: "print" | "pdf"
+) {
+  clearSessionData(userId);
+  updateSession(userId, {
+    state: "SELECTING_TEMPLATE",
+    chatId,
+    setupFlow: flow,
+  });
+
+  try {
+    await sendTelegramPlainMessage(
+      chatId,
+      "Step 1 of 2: Please choose your card template. You will choose Dark/Color next."
+    );
+    await sendTemplatePreviewSelection(chatId);
+  } catch (error) {
+    clearSessionData(userId);
+    console.error(`[Telegram card setup] Template selection failed for user ${userId}:`, error);
+    await sendTelegramPlainMessage(
+      chatId,
+      "⚠️ Template selection is temporarily unavailable. Please try again.",
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+  }
+}
+
 async function sendPhotoStylePreviewSelection(chatId: number) {
   const assets = await loadPhotoStylePreviewAssets();
   await sendTelegramAction(chatId, "upload_photo");
@@ -1475,8 +1565,37 @@ export async function handleTelegramUpdate(
     if (cbData && cbData.startsWith("set_photo_style:")) {
       const chosen = cbData.split(":")[1] as BotPhotoStyle;
       if (chosen === "color" || chosen === "bw") {
+        const activeSession = getSession(cbUserId, cbChatId);
+        const setupFlow = activeSession.setupFlow;
         await updateCustomerPhotoStyle(cbUserId, chosen).catch(() => null);
-        updateSession(cbUserId, { photoStyle: chosen });
+        updateSession(cbUserId, {
+          photoStyle: chosen,
+          state: setupFlow === "print" ? "WAITING_FOR_FAN" : setupFlow === "pdf" ? "WAITING_FOR_PDF" : activeSession.state,
+        });
+
+        if (setupFlow === "print" && activeSession.pendingVerifiedIdData) {
+          updateSession(cbUserId, { state: "GENERATING_CARD", setupFlow: "print" });
+          await renderAndDeliverVerifiedCard(cbUserId, cbChatId, activeSession.pendingVerifiedIdData);
+          return;
+        }
+
+        if (setupFlow === "print") {
+          await sendTelegramMessage(
+            cbChatId,
+            "✅ Step 2 of 2 complete. Now enter the 16-digit Fayda FAN number.",
+            { reply_markup: MAIN_MENU_KEYBOARD }
+          );
+          return;
+        }
+        if (setupFlow === "pdf") {
+          await sendTelegramPlainMessage(
+            cbChatId,
+            "✅ Step 2 of 2 complete. Now upload the PDF document.",
+            { reply_markup: MAIN_MENU_KEYBOARD }
+          );
+          return;
+        }
+
         await sendTelegramMessage(
           cbChatId,
           `🎨 *Photo Style Updated!*\n\nYour cards will now use *${chosen === "bw" ? "Dark" : "Color"}* portrait photos.\n\nTap *🪪 Print ID Card* to generate a card.`,
@@ -1489,8 +1608,31 @@ export async function handleTelegramUpdate(
     if (cbData && cbData.startsWith("set_template:")) {
       const chosen = cbData.split(":")[1] as CardTemplateId;
       if (["template1", "template2", "template3", "template4", "template5"].includes(chosen)) {
+        const activeSession = getSession(cbUserId, cbChatId);
+        const setupFlow = activeSession.setupFlow;
         await updateCustomerCardTemplate(cbUserId, chosen).catch(() => null);
         updateSession(cbUserId, { cardTemplate: chosen });
+
+        if (setupFlow === "print" || setupFlow === "pdf") {
+          updateSession(cbUserId, { state: "SELECTING_PHOTO_STYLE", setupFlow });
+          await sendTelegramPlainMessage(
+            cbChatId,
+            "Step 2 of 2: Please choose Color or Dark photo style.",
+            { reply_markup: MAIN_MENU_KEYBOARD }
+          );
+          try {
+            await sendPhotoStylePreviewSelection(cbChatId);
+          } catch (error) {
+            clearSessionData(cbUserId);
+            console.error(`[Telegram card setup] Photo style selection failed for user ${cbUserId}:`, error);
+            await sendTelegramPlainMessage(
+              cbChatId,
+              "⚠️ Photo style selection is temporarily unavailable. Please tap Print ID Card or Upload the document to try again.",
+              { reply_markup: MAIN_MENU_KEYBOARD }
+            );
+          }
+          return;
+        }
 
         const templateNames: Record<string, string> = {
           template1: "Template 1 (Classic Standard)",
@@ -1534,6 +1676,16 @@ export async function handleTelegramUpdate(
     await sendTelegramPlainMessage(
       chatId,
       "⏳ Your PDF is currently being analyzed. Please wait for the report to finish."
+    );
+    return;
+  }
+
+  if (currentSession.state === "SELECTING_TEMPLATE" || currentSession.state === "SELECTING_PHOTO_STYLE") {
+    await sendTelegramPlainMessage(
+      chatId,
+      currentSession.state === "SELECTING_TEMPLATE"
+        ? "Please choose a template using the buttons above, or tap Cancel to stop."
+        : "Please choose Color or Dark using the buttons above, or tap Cancel to stop."
     );
     return;
   }
@@ -1619,12 +1771,7 @@ export async function handleTelegramUpdate(
       );
       return;
     }
-    updateSession(userId, { state: "WAITING_FOR_PDF", chatId });
-    await sendTelegramPlainMessage(
-      chatId,
-      "Upload the document",
-      { reply_markup: MAIN_MENU_KEYBOARD }
-    );
+    await startCardSetupFlow(userId, chatId, "pdf");
     return;
   }
 
@@ -1847,14 +1994,16 @@ export async function handleTelegramUpdate(
         return;
       }
 
-      clearSessionData(userId);
-      updateSession(userId, { state: "WAITING_FOR_FAN", chatId });
+      await startCardSetupFlow(userId, chatId, "print");
+      return;
+      /*
       await sendTelegramMessage(
         chatId,
         `🪪 *Fayda National ID Verification*\n\nAvailable verifications: *${availablePoints}*\n\nPlease enter your *16-digit Fayda FAN number* (e.g. \`4952 8025 7094 3927\` or without spaces):`,
         { reply_markup: MAIN_MENU_KEYBOARD }
       );
       return;
+      */
     }
 
     // 2. Validate current state transitions
@@ -2046,8 +2195,33 @@ export async function handleTelegramUpdate(
             throw e;
           }
 
-          // Advance state to GENERATING_CARD
-          updateSession(userId, { state: "GENERATING_CARD" });
+          console.log(`[Bot] Mapping Fayda response data...`);
+          const idData = mapFaydaJsonResponseToIdData(verifyResponse.data);
+          updateSession(userId, {
+            state: "SELECTING_TEMPLATE",
+            setupFlow: "print",
+            pendingVerifiedIdData: idData,
+            activeRequestId: undefined,
+          });
+          clearInterval(actionTimer);
+          await sendTelegramMessage(
+            chatId,
+            "✅ Verification successful. Step 1 of 2: choose your card template. Dark/Color will be selected next."
+          );
+          try {
+            await sendTemplatePreviewSelection(chatId);
+          } catch (selectionError) {
+            clearSessionData(userId);
+            console.error(`[Bot] Post-verification template selection failed for user ${userId}:`, selectionError);
+            await sendTelegramPlainMessage(
+              chatId,
+              "⚠️ Template selection is temporarily unavailable. Please tap Print ID Card to start again.",
+              { reply_markup: MAIN_MENU_KEYBOARD }
+            );
+          }
+          return;
+
+          /*
           actionType = "upload_document";
 
           // Map data using existing mapper
@@ -2100,6 +2274,7 @@ export async function handleTelegramUpdate(
             `🎉 *All done!* Your ID card has been delivered.\n💰 Remaining verifications: *${remainingPoints}*\n\nTap *🪪 Print ID Card* if you need to verify another ID.`,
             { reply_markup: MAIN_MENU_KEYBOARD }
           );
+          */
         } catch (err) {
           clearInterval(actionTimer);
           console.error(`[Bot] Verification error for user ${userId}:`, err);

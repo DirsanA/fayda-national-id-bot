@@ -3,10 +3,12 @@ import path from "path";
 import os from "os";
 
 import type { DemoCardData } from "@/lib/pdf-extractor/demo-card-data";
-import type { CardPhotoStyle } from "@/types/id-card";
+import type { CardPhotoStyle, EthiopianIdData } from "@/types/id-card";
 
 export type SessionState =
   | "IDLE"
+  | "SELECTING_TEMPLATE"
+  | "SELECTING_PHOTO_STYLE"
   | "WAITING_FOR_FAN"
   | "REQUESTING_OTP"
   | "WAITING_FOR_OTP"
@@ -30,6 +32,8 @@ export interface UserSession {
   requestCount: number;
   lastRequestTime: number;
   activeRequestId?: string;
+  setupFlow?: "print" | "pdf";
+  pendingVerifiedIdData?: EthiopianIdData;
   cardTemplate?: "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
   photoStyle?: CardPhotoStyle;
   pendingDemoCard?: DemoCardData;
@@ -209,6 +213,8 @@ export function updateSession(userId: number, partial: Partial<UserSession>): Us
 
   // For critical OTP state transitions, save immediately to disk so hot-reloads or restarts never lose OTP state
   if (
+    partial.state === "SELECTING_TEMPLATE" ||
+    partial.state === "SELECTING_PHOTO_STYLE" ||
     partial.state === "WAITING_FOR_OTP" ||
     partial.state === "WAITING_FOR_FAN" ||
     partial.state === "VERIFYING_OTP" ||
@@ -234,6 +240,8 @@ export function clearSessionData(userId: number) {
     delete session.faydaSession;
     delete session.phone;
     delete session.activeRequestId;
+    delete session.setupFlow;
+    delete session.pendingVerifiedIdData;
     delete session.pendingDemoCard;
     delete session.editingDemoField;
     session.updatedAt = Date.now();
