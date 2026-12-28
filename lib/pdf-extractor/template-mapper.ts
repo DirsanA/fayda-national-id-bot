@@ -1,5 +1,6 @@
 import type { EthiopianIdData } from "../../types/id-card";
 import type { DemoCardData, DemoCardField } from "./demo-card-data";
+import { QR_CODE_PLACEHOLDER } from "../qr/generator";
 
 const ETHIOPIC_RE = /[\u1200-\u137F]/;
 
@@ -124,8 +125,8 @@ function safeFieldText(field: DemoCardField): string {
  *
  * - Never invents missing information.
  * - Preserves original extracted values verbatim.
- * - Converts extracted photo and QR PNG buffers into data URLs so existing
- *   card-renderer background removal (isolateSubjectClean) runs automatically.
+ * - Converts the extracted photo into a data URL. The QR slot is represented by
+ *   a placeholder and is replaced by a newly generated QR during rendering.
  */
 export function mapDemoCardToEthiopianIdData(demo: DemoCardData): EthiopianIdData {
   const name = splitBilingual(demo.full_name);
@@ -168,6 +169,8 @@ export function mapDemoCardToEthiopianIdData(demo: DemoCardData): EthiopianIdDat
     woredaEnglish: woreda.english,
 
     photoUrl: bufferToPngDataUrl(demo.photoBuffer),
-    qrCodeUrl: bufferToPngDataUrl(demo.qrBuffer),
+    // Reserve the QR slot. The renderer replaces this placeholder with a new
+    // application-generated QR; uploaded PDF QR bytes are never reused.
+    qrCodeUrl: QR_CODE_PLACEHOLDER,
   };
 }

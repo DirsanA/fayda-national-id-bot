@@ -146,7 +146,7 @@ export async function extractPdfDocument(
   const extracted_media_summary = mediaRes
     ? {
         photo_extracted: Boolean(mediaRes.media.photo),
-        qr_extracted: Boolean(mediaRes.media.qr),
+        qr_generated: true,
       }
     : undefined;
 
@@ -160,7 +160,6 @@ export async function extractPdfDocument(
         : undefined,
     date_of_expiry: mediaRes?.dateOfExpiry,
     date_of_issue: mediaRes?.dateOfIssue,
-    qr_data: mediaRes?.qrData,
     extracted_media_summary,
     media_buffers: mediaRes?.media,
     document_metadata: processed.metadata,

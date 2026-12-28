@@ -89,27 +89,13 @@ export function formatTelegramReport(result: PdfExtractionResult): string {
     lines.push(`Date of Issue: ${result.date_of_issue.raw} [${result.date_of_issue.source.toUpperCase()}]`);
   }
 
-  if (result.qr_data) {
-    const qrParts: string[] = [];
-    if (result.qr_data.fan) qrParts.push(`FAN: ${result.qr_data.fan}`);
-    if (result.qr_data.fin) qrParts.push(`FIN: ${result.qr_data.fin}`);
-    if (result.qr_data.serialNumber) qrParts.push(`SN: ${result.qr_data.serialNumber}`);
-    if (result.qr_data.fullName) qrParts.push(`Name: ${result.qr_data.fullName}`);
-    if (result.qr_data.dateOfBirth) qrParts.push(`DOB: ${result.qr_data.dateOfBirth}`);
-    if (result.qr_data.phoneNumber) qrParts.push(`Phone: ${result.qr_data.phoneNumber}`);
-    if (qrParts.length > 0) {
-      lines.push("");
-      lines.push("🔎 QR DECODED DATA");
-      lines.push("");
-      lines.push(...qrParts);
-    }
-  }
+  // QR data is intentionally never decoded from an uploaded PDF.
 
   if (result.extracted_media_summary) {
     const m = result.extracted_media_summary;
     const items: string[] = [];
     if (m.photo_extracted) items.push("Photo");
-    if (m.qr_extracted) items.push("QR Code");
+    if (m.qr_generated) items.push("New QR Code");
     if (items.length > 0) {
       lines.push("");
       lines.push("🖼️ EXTRACTED IMAGES");

@@ -37,7 +37,7 @@ export interface UserSession {
 // Ephemeral in-memory media buffers strictly isolated per Telegram userId.
 // Never persisted to disk JSON; cleared on cancel/expire/new upload.
 const globalForMedia = globalThis as unknown as {
-  pendingDemoMedia?: Map<number, { photoBuffer?: Buffer; qrBuffer?: Buffer; updatedAt: number }>;
+  pendingDemoMedia?: Map<number, { photoBuffer?: Buffer; updatedAt: number }>;
 };
 if (!globalForMedia.pendingDemoMedia) {
   globalForMedia.pendingDemoMedia = new Map();
@@ -45,14 +45,14 @@ if (!globalForMedia.pendingDemoMedia) {
 
 export function setPendingDemoMedia(
   userId: number,
-  media: { photoBuffer?: Buffer; qrBuffer?: Buffer }
+  media: { photoBuffer?: Buffer }
 ) {
   globalForMedia.pendingDemoMedia!.set(userId, { ...media, updatedAt: Date.now() });
 }
 
 export function getPendingDemoMedia(
   userId: number
-): { photoBuffer?: Buffer; qrBuffer?: Buffer } | undefined {
+): { photoBuffer?: Buffer } | undefined {
   const entry = globalForMedia.pendingDemoMedia!.get(userId);
   if (!entry) return undefined;
   if (Date.now() - entry.updatedAt > 10 * 60 * 1000) {

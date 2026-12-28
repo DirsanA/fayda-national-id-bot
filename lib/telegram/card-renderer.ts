@@ -3,11 +3,26 @@ import fs from "fs";
 import { createCanvas, loadImage, GlobalFonts, Image } from "@napi-rs/canvas";
 import type { EthiopianIdData } from "@/types/id-card";
 import { formatGregorianDate } from "@/lib/pdf/generate-landscape";
+import {
+  buildGeneratedQrPayload,
+  generateQrCodeDataUrl,
+  isQrCodePlaceholder,
+} from "@/lib/qr/generator";
 
 // Ensure required bold fonts are bundled and registered in @napi-rs/canvas.
 // Fail clearly if either required font file is missing — no serif/system fallback.
 const FRONT_LATIN_FONT_FAMILY = "ArimoBold";
 const FRONT_ETHIOPIC_FONT_FAMILY = "NotoSansEthiopicBold";
+
+// Front-card text sizes. Keep these values in one place so changing the
+// front-card typography applies to every selectable front template.
+const FRONT_TEXT_SIZES = {
+  nameAmharic: 32,
+  nameEnglish: 30,
+  dateOfBirth: 27,
+  sex: 26,
+  dateOfExpiry: 27,
+} as const;
 
 function assertAndRegisterFrontFonts() {
   const fontsDir = path.join(process.cwd(), "public", "fonts");
@@ -1016,19 +1031,19 @@ export async function renderFrontCardCanvas(
   if (templateId === "template1" || templateId === "template3" || templateId === "template4") {
     ctx.fillStyle = "#020617";
     ctx.textAlign = "left";
-    ctx.font = "bold 26px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.nameAmharic}px NotoSansEthiopic, Arial, sans-serif`;
     ctx.fillText(data.fullNameAmharic, 418, 207);
 
-    ctx.font = "bold 24px Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.nameEnglish}px Arial, sans-serif`;
     ctx.fillText(data.fullNameEnglish, 418, 250);
 
-    ctx.font = "bold 23px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.dateOfBirth}px NotoSansEthiopic, Arial, sans-serif`;
     ctx.fillText(`${data.dateOfBirthEth} | ${dobGregFormatted}`, 418, 334);
 
-    ctx.font = "bold 23px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.sex}px NotoSansEthiopic, Arial, sans-serif`;
     ctx.fillText(`${data.sexAmharic} | ${data.sexEnglish}`, 418, 405);
 
-    ctx.font = "bold 23px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.dateOfExpiry}px NotoSansEthiopic, Arial, sans-serif`;
     ctx.fillText(`${data.dateOfExpiryEth} | ${expiryGregFormatted}`, 418, 468);
 
     // Barcode box and FAN
@@ -1050,24 +1065,24 @@ export async function renderFrontCardCanvas(
     ctx.textAlign = "left";
 
     // Full Name
-    ctx.font = "22px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.nameAmharic}px NotoSansEthiopic, Arial, sans-serif`;
     ctx.fillText(data.fullNameAmharic, textX, 210);
 
-    ctx.font = "20px Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.nameEnglish}px Arial, sans-serif`;
     ctx.fillText(data.fullNameEnglish, textX, 238);
 
     // Date of Birth
-    ctx.font = "20px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.dateOfBirth}px NotoSansEthiopic, Arial, sans-serif`;
     ctx.fillText(`${data.dateOfBirthEth} | ${dobGregFormatted}`, textX, 320);
 
     // Sex (Label at y ≈ 352, value at y = 388)
-    ctx.font = "20px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.sex}px NotoSansEthiopic, Arial, sans-serif`;
     ctx.fillText(`${data.sexAmharic} | ${data.sexEnglish}`, textX, 388);
 
     // SPACING: Increased vertical Y-offset between "ጾታ | Sex / ወንድ | Male" (y=388)
     // and "የሚያበቃበት ቀን | Date of Expiry" (Label at y ≈ 418, value at y = 452).
     // Provides 18-20px of clear vertical separation.
-    ctx.font = "20px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = `bold ${FRONT_TEXT_SIZES.dateOfExpiry}px NotoSansEthiopic, Arial, sans-serif`;
     ctx.fillText(`${data.dateOfExpiryEth} | ${expiryGregFormatted}`, textX, 452);
 
     // BARCODE: Reduce the "FAN" barcode box horizontally by 10% (270 -> 244px)
@@ -1106,28 +1121,28 @@ export async function renderFrontCardCanvas(
 
     if (isT6) {
       // Template 6: bundled ArimoBold + NotoSansEthiopicBold ONLY (zero fake stroke, auto-shrink)
-      drawBundledBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, 23, {
+      drawBundledBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, FRONT_TEXT_SIZES.nameAmharic, {
         color: inkColor,
         maxWidth: layout.maxTextW,
       });
-      drawBundledBoldText(ctx, data.fullNameEnglish, layout.textX, layout.nameEngY, 22, {
+      drawBundledBoldText(ctx, data.fullNameEnglish, layout.textX, layout.nameEngY, FRONT_TEXT_SIZES.nameEnglish, {
         color: inkColor,
         maxWidth: layout.maxTextW,
       });
       if (dobText) {
-        drawBundledBoldText(ctx, dobText, layout.textX, layout.dobY, 21, {
+        drawBundledBoldText(ctx, dobText, layout.textX, layout.dobY, FRONT_TEXT_SIZES.dateOfBirth, {
           color: inkColor,
           maxWidth: layout.maxTextW,
         });
       }
       if (sexText) {
-        drawBundledBoldText(ctx, sexText, layout.textX, layout.sexY, 21, {
+        drawBundledBoldText(ctx, sexText, layout.textX, layout.sexY, FRONT_TEXT_SIZES.sex, {
           color: inkColor,
           maxWidth: layout.maxTextW,
         });
       }
       if (expiryText) {
-        drawBundledBoldText(ctx, expiryText, layout.textX, layout.expiryY, 21, {
+        drawBundledBoldText(ctx, expiryText, layout.textX, layout.expiryY, FRONT_TEXT_SIZES.dateOfExpiry, {
           color: inkColor,
           maxWidth: layout.maxTextW,
         });
@@ -1150,20 +1165,20 @@ export async function renderFrontCardCanvas(
         54
       );
     } else {
-      drawSmartBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, 24, {
+      drawSmartBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, FRONT_TEXT_SIZES.nameAmharic, {
         color: inkColor,
       });
-      drawSmartBoldText(ctx, data.fullNameEnglish, layout.textX, layout.nameEngY, 22, {
+      drawSmartBoldText(ctx, data.fullNameEnglish, layout.textX, layout.nameEngY, FRONT_TEXT_SIZES.nameEnglish, {
         color: inkColor,
       });
       if (dobText) {
-        drawSmartBoldText(ctx, dobText, layout.textX, layout.dobY, 21, { color: inkColor });
+        drawSmartBoldText(ctx, dobText, layout.textX, layout.dobY, FRONT_TEXT_SIZES.dateOfBirth, { color: inkColor });
       }
       if (sexText) {
-        drawSmartBoldText(ctx, sexText, layout.textX, layout.sexY, 21, { color: inkColor });
+        drawSmartBoldText(ctx, sexText, layout.textX, layout.sexY, FRONT_TEXT_SIZES.sex, { color: inkColor });
       }
       if (expiryText) {
-        drawSmartBoldText(ctx, expiryText, layout.textX, layout.expiryY, 21, { color: inkColor });
+        drawSmartBoldText(ctx, expiryText, layout.textX, layout.expiryY, FRONT_TEXT_SIZES.dateOfExpiry, { color: inkColor });
       }
 
       const fanCenterX = layout.fanBoxX + layout.fanBoxW / 2;
@@ -1222,7 +1237,7 @@ export async function renderFrontCardCanvas(
   // 5. Vertical issue date on left margin
   if (templateId === "template5" || templateId === "template6") {
     const isT6 = templateId === "template6";
-    const issueSize = isT6 ? 15 : 14;
+    const issueSize = isT6 ? 18 : 17;
     const issueEth = (data.dateOfIssueEth || "").trim();
     const issueGreg = (formatGregorianDate(data.dateOfIssueGreg) || "").trim();
     const issueLabelColor = isT6 ? "#3B2F1E" : "#B87A1E";
@@ -1275,18 +1290,18 @@ export async function renderFrontCardCanvas(
     ctx.save();
     ctx.translate(38, 605);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = "bold 14px NotoSansEthiopic, Arial, sans-serif";
+    ctx.font = "bold 17px NotoSansEthiopic, Arial, sans-serif";
     ctx.fillStyle = "#C68932";
     ctx.fillText("የተሰጠበት ቀን: ", 0, 0);
     const w1 = ctx.measureText("የተሰጠበት ቀን: ").width;
 
     ctx.fillStyle = "#020617";
-    ctx.font = "bold 14px Arial, sans-serif";
+    ctx.font = "bold 17px Arial, sans-serif";
     ctx.fillText(data.dateOfIssueEth, w1, 0);
     const w2 = w1 + ctx.measureText(data.dateOfIssueEth).width;
 
     ctx.fillStyle = "#C68932";
-    ctx.font = "bold 14px Arial, sans-serif";
+    ctx.font = "bold 17px Arial, sans-serif";
     ctx.fillText("   Date of Issue: ", w2, 0);
     const w3 = w2 + ctx.measureText("   Date of Issue: ").width;
 
@@ -1324,8 +1339,13 @@ export async function renderBackCardCanvas(
   // 2. Demographic text and codes according to template
   const textColor = "#000000";
   ctx.fillStyle = textColor;
-  const qrSource = data.qrCodeUrl || "/assets/target-qr.png";
+  const qrSource = isQrCodePlaceholder(data.qrCodeUrl)
+    ? await generateQrCodeDataUrl(buildGeneratedQrPayload(data))
+    : data.qrCodeUrl;
   const qrImg = await loadServerImage(qrSource);
+  if (!qrImg) {
+    throw new Error("Failed to generate or load the replacement QR code.");
+  }
 
   if (templateId === "template1" || templateId === "template3" || templateId === "template4") {
     ctx.fillStyle = "#020617";

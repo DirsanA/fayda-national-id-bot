@@ -421,7 +421,6 @@ async function handlePdfExtractionUpload(
     const demoData = mapExtractionToDemoCard(result);
     setPendingDemoMedia(userId, {
       photoBuffer: demoData.photoBuffer,
-      qrBuffer: demoData.qrBuffer,
     });
     const delivered = await renderAndSendTemplateCardFromPdf(userId, chatId, demoData);
     deliveryConfirmed = delivered;
@@ -492,7 +491,6 @@ async function renderAndSendDemoCard(
     const fullData: DemoCardData = {
       ...demoData,
       photoBuffer: demoData.photoBuffer || media?.photoBuffer,
-      qrBuffer: demoData.qrBuffer || media?.qrBuffer,
     };
 
     const previewBuffer = await renderDemoCardPreviewBuffer(fullData);
@@ -539,7 +537,6 @@ async function renderAndSendTemplateCardFromPdf(
     const fullData: DemoCardData = {
       ...demoData,
       photoBuffer: demoData.photoBuffer || media?.photoBuffer,
-      qrBuffer: demoData.qrBuffer || media?.qrBuffer,
     };
 
     const idData = mapDemoCardToEthiopianIdData(fullData);

@@ -54,9 +54,8 @@ export interface DemoCardData {
   warnings: string[];
   hasPhoto: boolean;
   hasQr: boolean;
-  // Ephemeral media buffers (never persisted to JSON disk store)
+  // Ephemeral portrait buffer (never persisted to JSON disk store)
   photoBuffer?: Buffer;
-  qrBuffer?: Buffer;
   generatedAtIso: string;
 }
 
@@ -165,7 +164,6 @@ export function mapExtractionToDemoCard(result: PdfExtractionResult): DemoCardDa
       };
 
   const photoBuffer = result.media_buffers?.photo;
-  const qrBuffer = result.media_buffers?.qr;
 
   const warnings: string[] = [...q.warnings];
   const dobCalendarNote = p.date_of_birth.notes?.find((n) => /calendar/i.test(n));
@@ -202,9 +200,10 @@ export function mapExtractionToDemoCard(result: PdfExtractionResult): DemoCardDa
     missingCount: q.missing_fields,
     warnings,
     hasPhoto: Boolean(photoBuffer),
-    hasQr: Boolean(qrBuffer),
+    // The QR is generated during rendering; no QR bytes from the uploaded PDF
+    // are retained in the extracted data.
+    hasQr: true,
     photoBuffer,
-    qrBuffer,
     generatedAtIso: new Date().toISOString(),
   };
 }
@@ -216,7 +215,6 @@ export function stripDemoCardBuffers(data: DemoCardData): DemoCardData {
   return {
     ...data,
     photoBuffer: undefined,
-    qrBuffer: undefined,
   };
 }
 

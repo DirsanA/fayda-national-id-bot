@@ -113,7 +113,7 @@ export interface AddressInformation {
 
 export interface ExtractedMediaSummary {
   photo_extracted: boolean;
-  qr_extracted: boolean;
+  qr_generated: boolean;
 }
 
 export interface PdfExtractionResult {
@@ -133,7 +133,7 @@ export interface PdfExtractionResult {
   address: AddressInformation;
   fin_number?: {
     value: string;
-    source: "text" | "qr" | "ocr";
+    source: "text" | "ocr";
   };
   date_of_expiry?: {
     eth?: string;
@@ -147,19 +147,9 @@ export interface PdfExtractionResult {
     raw: string;
     source: "text" | "ocr";
   };
-  qr_data?: {
-    fan?: string;
-    fin?: string;
-    serialNumber?: string;
-    fullName?: string;
-    dateOfBirth?: string;
-    phoneNumber?: string;
-    rawText?: string;
-  };
   extracted_media_summary?: ExtractedMediaSummary;
   media_buffers?: {
     photo?: Buffer;
-    qr?: Buffer;
   };
   document_metadata: DocumentMetadata;
   quality_report: QualityReport;

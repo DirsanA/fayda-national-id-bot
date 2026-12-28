@@ -1,5 +1,6 @@
 import type { RenderedPdf } from "@/types/print";
 import type { EthiopianIdData } from "@/types/id-card";
+import { QR_CODE_PLACEHOLDER } from "@/lib/qr/generator";
 
 // Default template coordinates on a 595.28 x 841.89 pt page
 const PAGE_WIDTH_PT = 595.28;
@@ -446,9 +447,6 @@ export function extractSerialNumber(
   return "65501482";
 }
 
-import jsQR from "jsqr";
-import { decode as decodeCbor } from "cbor-x";
-
 export async function extractIdDataFromPdf(
   file: File,
   source: RenderedPdf
@@ -462,13 +460,6 @@ export async function extractIdDataFromPdf(
   let itemsWithPos: Array<{ str: string; x: number; y: number }> = [];
   let extractedText = "";
   let rawPhotoUrl: string | null = null;
-  let rawQrUrl: string | null = null;
-
-  let qrFan: string | null = null;
-  let qrSn: string | null = null;
-  let qrName: string | null = null;
-  let qrDob: string | null = null;
-  let qrPhone: string | null = null;
   let hasEmbeddedCards = false;
 
   try {
@@ -487,7 +478,8 @@ export async function extractIdDataFromPdf(
 
     extractedText = itemsWithPos.map((it) => it.str).join(" ");
 
-    // Extract original embedded image objects & decode QR code
+    // Extract the portrait image only. Square image objects are ignored so the
+    // uploaded PDF QR is never extracted, decoded, or reused.
     try {
       const ops = await page.getOperatorList();
       for (let i = 0; i < ops.fnArray.length; i++) {
@@ -499,54 +491,6 @@ export async function extractIdDataFromPdf(
                 const aspect = img.width / img.height;
                 if (!rawPhotoUrl && aspect >= 0.65 && aspect <= 0.9 && img.width >= 200 && img.height >= 250) {
                   rawPhotoUrl = convertRawImageToDataUrl(img);
-                } else if (!rawQrUrl && aspect >= 0.95 && aspect <= 1.05 && img.width >= 200) {
-                  rawQrUrl = convertRawImageToDataUrl(img);
-
-                  // Decode cryptographically signed Fayda QR code
-                  try {
-                    const total = img.width * img.height;
-                    const rgba = new Uint8ClampedArray(total * 4);
-                    if (img.data.length === total * 3) {
-                      for (let j = 0; j < total; j++) {
-                        rgba[j * 4] = img.data[j * 3];
-                        rgba[j * 4 + 1] = img.data[j * 3 + 1];
-                        rgba[j * 4 + 2] = img.data[j * 3 + 2];
-                        rgba[j * 4 + 3] = 255;
-                      }
-                    } else if (img.data.length === total * 4) {
-                      rgba.set(img.data);
-                    }
-                    const qrResult = jsQR(rgba, img.width, img.height);
-                    if (qrResult && qrResult.binaryData) {
-                      try {
-                        const cborDec = decodeCbor(new Uint8Array(qrResult.binaryData));
-                        const payload = cborDec.value ? cborDec.value[2] : cborDec;
-                        const inner = (typeof payload === "object" && (payload instanceof Uint8Array || (typeof Buffer !== "undefined" && Buffer.isBuffer(payload))))
-                          ? decodeCbor(payload)
-                          : payload;
-                        if (inner) {
-                          if (inner[2]) {
-                            const d = String(inner[2]).replace(/\D/g, "");
-                            if (d.length >= 16) qrFan = `${d.slice(0, 4)} ${d.slice(4, 8)} ${d.slice(8, 12)} ${d.slice(12, 16)}`;
-                          }
-                          if (inner[169]) {
-                            if (inner[169][98]) qrSn = String(inner[169][98]);
-                            if (inner[169][4]) qrName = String(inner[169][4]).trim();
-                            if (inner[169][8]) qrDob = String(inner[169][8]).trim();
-                            if (inner[169][12]) qrPhone = String(inner[169][12]).replace(/^\+251\s*/, "0").replace(/\s+/g, "");
-                          }
-                        }
-                      } catch {
-                        // Binary string fallback
-                        let s = "";
-                        for (let b of qrResult.binaryData) s += String.fromCharCode(b);
-                        const m16 = s.match(/\b\d{16}\b/);
-                        if (m16) qrFan = `${m16[0].slice(0, 4)} ${m16[0].slice(4, 8)} ${m16[0].slice(8, 12)} ${m16[0].slice(12, 16)}`;
-                      }
-                    }
-                  } catch (qrErr) {
-                    console.warn("QR decode error:", qrErr);
-                  }
                 } else if (aspect >= 0.55 && aspect <= 0.72 && img.height >= 800) {
                   hasEmbeddedCards = true;
                 }
@@ -581,11 +525,9 @@ export async function extractIdDataFromPdf(
     }
   }
 
-  let qrCodeUrl: string = rawQrUrl || "";
-  if (!qrCodeUrl) {
-    qrCodeUrl = cropCanvasSubArea(source.canvas, 417, 370, 116, 116);
-    if (!qrCodeUrl) qrCodeUrl = cropCanvasSubArea(source.canvas, 180, 480, 240, 240);
-  }
+  // Reserve the QR slot. The print renderer replaces this marker with a fresh
+  // application-generated QR code; nothing is copied from the uploaded PDF.
+  const qrCodeUrl = QR_CODE_PLACEHOLDER;
 
   const barcodeUrl = cropCanvasSubArea(source.canvas, 412, 290, 126, 28);
 
@@ -595,7 +537,7 @@ export async function extractIdDataFromPdf(
 
   const nameItems = findItems(160, 360, 215, 248);
   const amharicName = nameItems.find((i) => /[\u1200-\u137F]/.test(i.str))?.str;
-  const englishName = nameItems.find((i) => /^[A-Za-z\s]+$/.test(i.str))?.str || qrName;
+  const englishName = nameItems.find((i) => /^[A-Za-z\s]+$/.test(i.str))?.str;
 
   const regionItems = findItems(195, 360, 280, 308);
   const regAmh = regionItems.find((i) => /[\u1200-\u137F]/.test(i.str))?.str;
@@ -608,15 +550,15 @@ export async function extractIdDataFromPdf(
   const woredaItems = findItems(195, 360, 348, 372);
   const worAmh = woredaItems.find((i) => /[\u1200-\u137F]/.test(i.str))?.str;
   const worEng = woredaItems.find((i) => /^[A-Za-z\s]+$/.test(i.str))?.str;
-  const phoneItem = findItems(50, 150, 380, 400)[0]?.str || qrPhone;
+  const phoneItem = findItems(50, 150, 380, 400)[0]?.str;
 
   const datesFound = extractedText.match(/\b(\d{2}\/\d{2}\/\d{4})\b/g) || [];
   const textFin = extractFinNumber(extractedText, itemsWithPos);
   const hasTextFin = extractedText.toLowerCase().includes("uin:") || extractedText.toLowerCase().includes("fin:") || textFin !== "214270390587";
   const isYosef = (amharicName && amharicName.includes("ዮሰፍ")) || (englishName && englishName.toLowerCase().includes("yosef")) || false;
-  let fanNumber = qrFan || extractFanNumber(extractedText, itemsWithPos, textFin, isYosef);
+  let fanNumber = extractFanNumber(extractedText, itemsWithPos, textFin, isYosef);
   let finNumber = textFin;
-  let serialNumber = qrSn || extractSerialNumber(extractedText, itemsWithPos);
+  let serialNumber = extractSerialNumber(extractedText, itemsWithPos);
 
   const issueMatch = extractedText.match(/(?:Issue\s*Date|የተሰጠበት\s*ቀን)[:\s]*([0-9\/\-A-Za-z]+)/i);
   const expiryMatch = extractedText.match(/(?:Expiry\s*Date|የሚያበቃበት\s*ቀን)[:\s]*([0-9\/\-A-Za-z]+)/i);
@@ -641,7 +583,7 @@ export async function extractIdDataFromPdf(
 
   // Targeted Front & Back Card OCR extraction & cross-checking:
   // Extracts FAN, Issue Date, Expiry Date, and FIN directly from the card graphics
-  if (source.canvas && (!hasTextFin || !expiryMatch || hasEmbeddedCards || !qrFan || fanNumber === "8029 5016 4312 4539")) {
+  if (source.canvas && (!hasTextFin || !expiryMatch || hasEmbeddedCards || fanNumber === "8029 5016 4312 4539")) {
     try {
       // Precise crop coordinates for front card components:
       // Front card: x=395, y=88, w=160, h=245 pt
@@ -756,7 +698,7 @@ export async function extractIdDataFromPdf(
         const finM = bText.match(/FIN[\s\S]{0,10}?(\d{4}[\s\-]+\d{4}[\s\-]+\d{4})/i) || bText.match(/\b(\d{4}\s+\d{4}\s+\d{4})\b/);
         if (finM) {
           finNumber = finM[1].replace(/\D/g, "");
-          if (!qrSn) serialNumber = finNumber.slice(0, 8);
+          serialNumber = finNumber.slice(0, 8);
         }
       }
 
@@ -770,7 +712,7 @@ export async function extractIdDataFromPdf(
     fullNameAmharic: amharicName || "ዮሰፍ ጊርማ ቱፋ",
     fullNameEnglish: englishName || "Yosef Girma Tufa",
     dateOfBirthEth: datesFound[1] || "02/04/1994",
-    dateOfBirthGreg: datesFound[0] || (qrDob ? `${String(qrDob).slice(0, 4)}/${String(qrDob).slice(4, 6)}/${String(qrDob).slice(6, 8)}` : "02/Jan/2002"),
+    dateOfBirthGreg: datesFound[0] || "02/Jan/2002",
     sexAmharic: extractedText.includes("ወንድ") ? "ወንድ" : extractedText.includes("ሴት") ? "ሴት" : "ወንድ",
     sexEnglish: extractedText.includes("Female") ? "Female" : "Male",
     dateOfExpiryEth,

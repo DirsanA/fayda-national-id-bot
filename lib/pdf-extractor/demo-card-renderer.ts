@@ -2,6 +2,7 @@ import path from "path";
 import fs from "fs";
 import { createCanvas, loadImage, GlobalFonts } from "@napi-rs/canvas";
 import type { DemoCardData, DemoCardField } from "./demo-card-data";
+import { buildGeneratedQrPayload, generateQrCodeBuffer } from "../qr/generator";
 
 // Register Ethiopic font matching existing lib/telegram/card-renderer.ts
 try {
@@ -266,7 +267,7 @@ function drawPanelFrame(ctx: any, x: number, y: number, title: string, subtitle:
 
 /**
  * Renders a crisp side-by-side SAMPLE/DEMO information card preview PNG Buffer
- * using the extracted PDF data, photo, and QR code.
+ * using the extracted PDF data and photo, with a newly generated QR code.
  *
  * Strictly separate from official ID templates and clearly watermarked as SAMPLE/DEMO.
  */
@@ -366,7 +367,7 @@ export async function renderDemoCardPreviewBuffer(data: DemoCardData): Promise<B
     backX,
     cardY,
     "PDF EXTRACTED SUMMARY  •  BACK",
-    "Extracted Address, QR & Quality Report (Not an Official ID)"
+    "Extracted Address, New QR & Quality Report (Not an Official ID)"
   );
 
   // Address fields on left side of Back Panel
@@ -393,30 +394,20 @@ export async function renderDemoCardPreviewBuffer(data: DemoCardData): Promise<B
   ctx.lineWidth = 2;
   ctx.stroke();
 
-  if (data.qrBuffer) {
-    try {
-      const qrImg = await loadImage(data.qrBuffer);
-      ctx.drawImage(qrImg, qrX + 10, qrY + 10, qrSize - 20, qrSize - 20);
-    } catch {
-      drawMixedText(ctx, "QR Unavailable", qrX + qrSize / 2, qrY + qrSize / 2, 16, {
-        color: "#64748b",
-        align: "center",
-      });
-    }
-  } else {
-    drawMixedText(ctx, "QR Code", qrX + qrSize / 2, qrY + qrSize / 2 - 8, 18, {
-      color: "#64748b",
-      bold: true,
-      align: "center",
-    });
-    drawMixedText(ctx, "Not Found", qrX + qrSize / 2, qrY + qrSize / 2 + 18, 15, {
-      color: "#94a3b8",
-      align: "center",
-    });
-  }
+  const generatedQr = await generateQrCodeBuffer(
+    buildGeneratedQrPayload({
+      fullNameEnglish: data.full_name.displayValue,
+      fanNumber: data.identification_number.displayValue,
+      finNumber: data.fin_number.displayValue,
+      dateOfBirthEth: data.date_of_birth.displayValue,
+      phoneNumber: data.phone_number.displayValue,
+    })
+  );
+  const qrImg = await loadImage(generatedQr);
+  ctx.drawImage(qrImg, qrX + 10, qrY + 10, qrSize - 20, qrSize - 20);
   ctx.restore();
 
-  drawMixedText(ctx, "Extracted QR Preview", qrX + qrSize / 2, qrY + qrSize + 24, 14, {
+  drawMixedText(ctx, "Generated QR Preview", qrX + qrSize / 2, qrY + qrSize + 24, 14, {
     color: "#475569",
     bold: true,
     align: "center",

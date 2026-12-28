@@ -1,4 +1,9 @@
 import { PDFDocument } from "pdf-lib";
+import {
+  buildGeneratedQrPayload,
+  generateQrCodeDataUrl,
+  isQrCodePlaceholder,
+} from "@/lib/qr/generator";
 import { ID1_HEIGHT_MM, ID1_WIDTH_MM } from "@/types/print";
 import type { EthiopianIdData } from "@/types/id-card";
 import { removePhotoBackground } from "@/lib/pdf/extract";
@@ -326,18 +331,18 @@ export async function renderFrontCardToCanvas(data: EthiopianIdData): Promise<HT
   ctx.save();
   ctx.translate(38, 605);
   ctx.rotate(-Math.PI / 2);
-  ctx.font = "bold 14px 'Noto Sans Ethiopic', sans-serif";
+  ctx.font = "bold 17px 'Noto Sans Ethiopic', sans-serif";
   ctx.fillStyle = "#C68932";
   ctx.fillText("የተሰጠበት ቀን: ", 0, 0);
   const w1 = ctx.measureText("የተሰጠበት ቀን: ").width;
 
   ctx.fillStyle = "#020617";
-  ctx.font = "bold 14px 'Inter', sans-serif";
+  ctx.font = "bold 17px 'Inter', sans-serif";
   ctx.fillText(data.dateOfIssueEth, w1, 0);
   const w2 = w1 + ctx.measureText(data.dateOfIssueEth).width;
 
   ctx.fillStyle = "#C68932";
-  ctx.font = "bold 14px 'Inter', sans-serif";
+  ctx.font = "bold 17px 'Inter', sans-serif";
   ctx.fillText("   Date of Issue: ", w2, 0);
   const w3 = w2 + ctx.measureText("   Date of Issue: ").width;
 
@@ -399,12 +404,14 @@ export async function renderBackCardToCanvas(data: EthiopianIdData): Promise<HTM
   ctx.fillText(data.serialNumber || "65501482", 835, 597);
 
   // 5. Draw QR code cleanly inside the white QR container (square 490x490)
-  const qrSource = data.qrCodeUrl || "/assets/target-qr.png";
+  const qrSource = isQrCodePlaceholder(data.qrCodeUrl)
+    ? await generateQrCodeDataUrl(buildGeneratedQrPayload(data))
+    : data.qrCodeUrl;
   try {
     const qrImg = await loadImage(qrSource);
     ctx.drawImage(qrImg, 462, 47, 490, 490);
-  } catch {
-    // QR fallback
+  } catch (error) {
+    throw new Error(`Failed to render the generated QR code: ${error instanceof Error ? error.message : "unknown error"}`);
   }
 
   return canvas;
