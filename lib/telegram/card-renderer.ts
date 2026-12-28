@@ -755,9 +755,11 @@ const TEMPLATE_CONFIG: Record<CardTemplateId, { front: string; back: string }> =
     front: "card-front-template.png",
     back: "card-back-template.png",
   },
+  // Legacy database records may still contain template2. It is retired and
+  // intentionally falls back to the standard assets instead of front2.png.
   template2: {
-    front: "front2.png",
-    back: "back2.png",
+    front: "card-front-template.png",
+    back: "card-back-template.png",
   },
   template3: {
     // front3.png has an open photo area (no opaque slot fill) so that the
@@ -822,7 +824,7 @@ async function getBackTemplateImage(templateId: CardTemplateId = "template1"): P
 
 // Background prewarm to guarantee instant 0ms disk latency on any template
 export function prewarmTemplates() {
-  const ids: CardTemplateId[] = ["template1", "template2", "template3", "template4", "template5", "template6"];
+  const ids: CardTemplateId[] = ["template1", "template3", "template4", "template5", "template6"];
   for (const id of ids) {
     getFrontTemplateImage(id).catch(() => { });
     getBackTemplateImage(id).catch(() => { });
@@ -879,8 +881,11 @@ export type BotPhotoStyle = CardPhotoStyle;
 export async function renderFrontCardCanvas(
   data: EthiopianIdData,
   photoStyle: BotPhotoStyle = "bw",
-  templateId: CardTemplateId = "template1"
+  requestedTemplateId: CardTemplateId = "template1"
 ): Promise<any> {
+  // Template 2 has been retired. Existing customers who still have the old
+  // value in MongoDB safely render with the standard Template 1 instead.
+  const templateId: CardTemplateId = requestedTemplateId === "template2" ? "template1" : requestedTemplateId;
   const canvas = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
   const ctx = canvas.getContext("2d");
   ctx.imageSmoothingEnabled = true;
@@ -922,7 +927,7 @@ export async function renderFrontCardCanvas(
         ctx.clip();
         ctx.drawImage(photoDrawable, photoX, photoY, photoW, photoH);
         ctx.restore();
-      } else if (templateId === "template2" || templateId === "template5" || templateId === "template6") {
+      } else if (templateId === "template5" || templateId === "template6") {
         const targetW = 282;
         const targetH = 354;
         const photoX = 72;
@@ -1074,7 +1079,7 @@ export async function renderFrontCardCanvas(
     ctx.fillText(data.fanNumber, barcodeBoxX + barcodeBoxW / 2, barcodeBoxY + 26);
     ctx.textAlign = "left";
     drawCode128Barcode(ctx, data.fanNumber, barcodeBoxX + 10, barcodeBoxY + 34, barcodeBoxW - 20, 52);
-  } else if (templateId === "template2") {
+  } else if ((templateId as string) === "template2") {
     // 1. PERFECT LINE-BY-LINE ALIGNMENT & SPACING (FRONT):
     // Strict vertical grid line matching preprinted labels at x = 398
     const textX = 398;
@@ -1226,7 +1231,7 @@ export async function renderFrontCardCanvas(
       ctx.drawImage(photoDrawable, 830, 460, 113, 134);
       ctx.restore();
     } else {
-      const isT2 = templateId === "template2";
+      const isT2 = (templateId as string) === "template2";
       const miniW = isT2 ? 116 : 115;
       const miniH = isT2 ? 150 : 135;
       const miniX = isT2 ? 792 : 830;
@@ -1391,7 +1396,7 @@ export async function renderBackCardCanvas(
     if (qrImg) {
       ctx.drawImage(qrImg, 462, 47, 490, 490);
     }
-  } else if (templateId === "template2" || templateId === "template5" || templateId === "template6") {
+  } else if (templateId === "template5" || templateId === "template6") {
     // 2. PERFECT LINE-BY-LINE ALIGNMENT & SPACING (BACK):
     // Single vertical grid line at x = 60
     const backTextX = 60;
