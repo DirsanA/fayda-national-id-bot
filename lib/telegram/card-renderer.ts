@@ -883,8 +883,8 @@ export async function renderFrontCardCanvas(
   photoStyle: BotPhotoStyle = "bw",
   requestedTemplateId: CardTemplateId = "template1"
 ): Promise<any> {
-  // Template 2 has been retired. Existing customers who still have the old
-  // value in MongoDB safely render with the standard Template 1 instead.
+  // Keep rendering safe for the reordered Template 2 preview. Existing
+  // records also remain valid by using the standard renderer assets.
   const templateId: CardTemplateId = requestedTemplateId === "template2" ? "template1" : requestedTemplateId;
   const canvas = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
   const ctx = canvas.getContext("2d");

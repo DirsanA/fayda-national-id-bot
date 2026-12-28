@@ -760,14 +760,14 @@ async function sendTemplatePreviewSelection(
       inline_keyboard: [
         [
           { text: "1", callback_data: "set_template:template1" },
+          { text: "2", callback_data: "set_template:template2" },
+        ],
+        [
           { text: "3", callback_data: "set_template:template3" },
-        ],
-        [
           { text: "4", callback_data: "set_template:template4" },
-          { text: "5", callback_data: "set_template:template5" },
         ],
         [
-          { text: "6", callback_data: "set_template:template6" },
+          { text: "5", callback_data: "set_template:template5" },
         ],
       ],
     },
@@ -1488,16 +1488,16 @@ export async function handleTelegramUpdate(
 
     if (cbData && cbData.startsWith("set_template:")) {
       const chosen = cbData.split(":")[1] as CardTemplateId;
-      if (["template1", "template3", "template4", "template5", "template6"].includes(chosen)) {
+      if (["template1", "template2", "template3", "template4", "template5"].includes(chosen)) {
         await updateCustomerCardTemplate(cbUserId, chosen).catch(() => null);
         updateSession(cbUserId, { cardTemplate: chosen });
 
         const templateNames: Record<string, string> = {
           template1: "Template 1 (Classic Standard)",
+          template2: "Template 2",
           template3: "Template 3 (Minimal)",
           template4: "Template 4 (Custom Front 4)",
-      template5: "Template 5 (Custom Front 5)",
-      template6: "Template 6 (Custom Front 6)",
+          template5: "Template 5 (Custom Front 5)",
         };
 
         if (cbChatId) {

@@ -10,7 +10,7 @@ function callbackAckText(data: unknown): string | undefined {
   if (typeof data !== "string") return undefined;
   if (data.startsWith("set_template:")) {
     const template = data.slice("set_template:".length).toUpperCase();
-    return /^TEMPLATE(?:1|3|4|5|6)$/.test(template) ? `Selected ${template}` : undefined;
+    return /^TEMPLATE[1-5]$/.test(template) ? `Selected ${template}` : undefined;
   }
   if (data.startsWith("set_photo_style:")) {
     const style = data.slice("set_photo_style:".length);

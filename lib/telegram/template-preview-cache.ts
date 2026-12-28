@@ -7,10 +7,10 @@ import type { CardPhotoStyle } from "@/types/id-card";
 
 export const TEMPLATE_PREVIEW_IDS: CardTemplateId[] = [
   "template1",
+  "template2",
   "template3",
   "template4",
   "template5",
-  "template6",
 ];
 export const PHOTO_STYLE_PREVIEW_IDS: CardPhotoStyle[] = ["color", "bw"];
 
