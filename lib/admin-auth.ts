@@ -8,6 +8,14 @@ function adminSecret() {
   return (process.env.ADMIN_SECRET || "").trim();
 }
 
+function adminUsername() {
+  return (process.env.ADMIN_USERNAME || "").trim();
+}
+
+function adminPassword() {
+  return (process.env.ADMIN_PASSWORD || "").trim();
+}
+
 export function isAdminAuthConfigured() {
   return true;
 }
@@ -19,8 +27,8 @@ function signature(expiresAt: string, secret: string) {
 export function validateAdminCredentials(username: unknown, password: unknown) {
   const secret = adminSecret();
   if (typeof username !== "string" || typeof password !== "string") return false;
-  const expectedUser = "danuhd";
-  const expectedPassword = "danuhd";
+  const expectedUser = adminUsername();
+  const expectedPassword = adminPassword();
   const safeEqual = (left: string, right: string) => {
     const a = Buffer.from(left);
     const b = Buffer.from(right);
