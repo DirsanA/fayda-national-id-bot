@@ -306,6 +306,12 @@ export class TelegramLoadingSession {
     const msgId = await this.getMessageIdAsync();
     if (msgId === null || this.state !== "active") return false;
 
+    // Stop any active spinner and wait for an in-flight frame so it can never
+    // overwrite this message (e.g. "✅ Verified Name: ...").
+    this.stopSpinner();
+    if (this.inFlightSpin) await this.inFlightSpin;
+    if (this.state !== "active") return false;
+
     try {
       const editExtra = stripReplyKeyboardMarkup(options?.extra);
       const res = await this.transport.edit(

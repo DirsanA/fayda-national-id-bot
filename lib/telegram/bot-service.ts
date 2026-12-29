@@ -1,4 +1,5 @@
 import { setDefaultResultOrder } from "node:dns";
+import https from "node:https";
 import { mapFaydaJsonResponseToIdData } from "@/lib/fayda-mapper";
 import { convertGregorianToEthiopian } from "@/lib/date-utils";
 import type { BotPhotoStyle, CardTemplateId } from "@/lib/telegram/card-renderer";
@@ -105,7 +106,7 @@ if (process.platform === "win32") {
 
 function getDefaultFaydaApiKey(): string {
   const raw = process.env.FAYDA_API_KEY || "";
-  const key = raw.replace(/^FAYDA_API_KEY=/, "").trim();
+  const key = raw.replace(/^FAYDA_API_KEY=/, "").trim().replace(/^["']|["']$/g, "").trim();
   if (!key) {
     throw new Error("FAYDA_API_KEY is not configured in .env");
   }
@@ -913,7 +914,10 @@ async function renderAndDeliverVerifiedCard(
 
   try {
     if (options?.skipStatusMessage) {
-      await sendTelegramAction(chatId, actionType);
+      // Verified name message already triggered upload_document; don't block rendering.
+      if (!hasActiveTelegramLoading()) {
+        void sendTelegramAction(chatId, actionType).catch(() => {});
+      }
     } else {
       await updateActiveTelegramLoading(
         chatId,
@@ -1033,12 +1037,26 @@ async function sendOtpForPrintFlow(
     // Ignore errors from OTP requests belonging to a cancelled or superseded session.
     if (getSession(userId, chatId).activeRequestId !== reqId) return;
     updateSession(userId, { state: "WAITING_FOR_FAN", fanNumber: cleanFan, activeRequestId: undefined });
-    const networkFailure = err instanceof TypeError && /fetch failed/i.test(err.message);
+    const preConnect = (err as any)?.faydaPreConnect === true;
+    const networkFailure =
+      preConnect ||
+      (err as any)?.faydaNetworkAmbiguous === true ||
+      (err instanceof TypeError && /fetch failed/i.test(err.message));
     if (networkFailure) {
-      const causeCode = (err as TypeError & { cause?: { code?: string } }).cause?.code;
-      console.error("[Fayda send-otp] Network request failed:", causeCode || err.message);
+      const cause = (err as { cause?: { code?: string; message?: string; name?: string } })?.cause;
+      console.error(
+        "[Fayda send-otp] Network request failed:",
+        JSON.stringify({
+          name: err instanceof Error ? err.name : "Unknown",
+          code: cause?.code || (err as any)?.code || null,
+          cause: cause?.message || (err instanceof Error ? err.message : String(err)),
+          pre_connect: preConnect,
+        })
+      );
     }
-    const errMsg = networkFailure
+    const errMsg = preConnect
+      ? "Could not connect to the Fayda server right now. No OTP was sent. Please try again in a moment."
+      : networkFailure
       ? "Could not get a response from Fayda. The OTP request may still have gone through; check your phone before trying again."
       : err instanceof Error ? err.message : "Error contacting Fayda server";
     await sendTelegramMessage(
@@ -1174,6 +1192,96 @@ export async function startTelegramLoading(update: any): Promise<() => Promise<v
   return () => session.cleanup();
 }
 
+const SAFE_PRE_CONNECT_CODES = new Set([
+  "ECONNREFUSED",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function postFaydaJsonOnce(
+  urlString: string,
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number
+): Promise<{ status: number; data: any }> {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlString);
+    const bodyBuf = Buffer.from(body, "utf8");
+    let requestSent = false;
+    let settled = false;
+
+    const finishError = (err: any, isPreConnect: boolean) => {
+      if (settled) return;
+      settled = true;
+      const wrapped: any = err instanceof Error ? err : new Error(String(err));
+      if (isPreConnect) wrapped.faydaPreConnect = true;
+      else wrapped.faydaNetworkAmbiguous = true;
+      reject(wrapped);
+    };
+
+    const req = https.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port || 443,
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        // Use a fresh TLS connection per OTP request to avoid stale keep-alive
+        // socket resets (UND_ERR_SOCKET / ECONNRESET) on serverless and proxies.
+        agent: false,
+        family: 4,
+        headers: {
+          ...headers,
+          "Content-Length": String(bodyBuf.length),
+          Connection: "close",
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          const raw = Buffer.concat(chunks).toString("utf8");
+          let data: any = null;
+          try {
+            data = raw ? JSON.parse(raw) : null;
+          } catch {
+            data = null;
+          }
+          resolve({ status: res.statusCode ?? 0, data });
+        });
+        res.on("error", (err) => finishError(err, false));
+      }
+    );
+
+    req.on("socket", (socket) => {
+      socket.once("secureConnect", () => {
+        requestSent = true;
+      });
+    });
+
+    req.on("timeout", () => {
+      req.destroy();
+      const timeoutErr = new Error("Fayda OTP request timed out. Please try again.");
+      timeoutErr.name = "AbortError";
+      finishError(timeoutErr, !requestSent);
+    });
+
+    req.on("error", (err: any) => {
+      const code = String(err?.code || err?.cause?.code || "");
+      const isPreConnect = !requestSent || SAFE_PRE_CONNECT_CODES.has(code);
+      finishError(err, isPreConnect);
+    });
+
+    req.write(bodyBuf);
+    req.end();
+  });
+}
+
 // Handle Fayda API: Send OTP using shared server API key (or custom key if provided)
 async function requestFaydaOtp(fanNumber: string, apiKey?: string) {
   const effectiveKey = (apiKey || getDefaultFaydaApiKey()).trim();
@@ -1181,45 +1289,63 @@ async function requestFaydaOtp(fanNumber: string, apiKey?: string) {
     throw new Error("No Fayda API key configured on server.");
   }
   const cleanedFan = fanNumber.replace(/\s+/g, "");
+  const payload = JSON.stringify({ fanNumber: cleanedFan });
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "x-api-key": effectiveKey,
+  };
 
-  const startedAt = performance.now();
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 45_000);
-  timeoutId.unref?.();
-  let res: Response;
-  let data: any;
-  try {
-    res = await fetch(`${FAYDA_BASE_URL}/send-otp`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": effectiveKey,
-      },
-      body: JSON.stringify({ fanNumber: cleanedFan }),
-      signal: controller.signal,
-    });
-    data = await res.json().catch((parseErr) => {
-      if (controller.signal.aborted) throw parseErr;
-      return null;
-    });
-    logPerf("fayda_send_otp_ms", performance.now() - startedAt, res.ok, {
-      http_status: res.status,
-    });
-  } catch (error) {
-    logPerf("fayda_send_otp_ms", performance.now() - startedAt, false);
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new Error("Fayda OTP request timed out. Please try again.");
+  let lastErr: any = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const startedAt = performance.now();
+    try {
+      const { status, data } = await postFaydaJsonOnce(
+        `${FAYDA_BASE_URL}/send-otp`,
+        headers,
+        payload,
+        45_000
+      );
+      const ok = status >= 200 && status < 300;
+      logPerf("fayda_send_otp_ms", performance.now() - startedAt, ok, {
+        attempt,
+        http_status: status,
+      });
+
+      if (!ok) {
+        const message = data?.message || `Fayda API error (status ${status})`;
+        console.error(`[Fayda send-otp] HTTP ${status} attempt ${attempt}/2: ${message}`);
+        if ((status === 502 || status === 503 || status === 504) && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 800 + Math.round(Math.random() * 400)));
+          continue;
+        }
+        const httpErr: any = new Error(message);
+        httpErr.faydaHttpError = true;
+        throw httpErr;
+      }
+      return data;
+    } catch (error: any) {
+      if (error?.faydaHttpError) throw error;
+      lastErr = error;
+      logPerf("fayda_send_otp_ms", performance.now() - startedAt, false, {
+        attempt,
+        pre_connect: Boolean(error?.faydaPreConnect),
+        code: error?.code || error?.cause?.code || undefined,
+      });
+
+      // Only retry when the connection failed BEFORE the request could reach Fayda,
+      // so we never trigger duplicate OTP SMS messages.
+      if (error?.faydaPreConnect && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 800 + Math.round(Math.random() * 400)));
+        continue;
+      }
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new Error("Fayda OTP request timed out. Please try again.");
+      }
+      throw error;
     }
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
   }
-  if (!res.ok) {
-    const message = data?.message || `Fayda API error (status ${res.status})`;
-    console.error(`[Fayda send-otp] HTTP ${res.status}: ${message}`);
-    throw new Error(message);
-  }
-  return data;
+  throw lastErr || new Error("Error contacting Fayda server");
 }
 
 // Handle Fayda API: Verify OTP using shared server API key (or custom key if provided)

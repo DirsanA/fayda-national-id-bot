@@ -318,6 +318,40 @@ try {
     assert.equal(calls.filter((c) => c.op === "edit").length, editsAfterCleanup);
   });
 
+  await test("update with keepMessage waits for in-flight spinner so Verified Name is never overwritten", async () => {
+    const editOrder = [];
+    let resolveSpin;
+    const { transport } = makeMockTransport({
+      edit: async (_chatId, _msgId, text) => {
+        if (text.startsWith("⌛")) {
+          await new Promise((r) => {
+            resolveSpin = r;
+          });
+        }
+        editOrder.push(text);
+        return { ok: true };
+      },
+    });
+    const session = new TelegramLoadingSession({
+      chatId: 59,
+      transport,
+      actionIntervalMs: 0,
+      spinIntervalMs: 25,
+      maxHoldMs: 0,
+    });
+    await session.start();
+    await new Promise((r) => setTimeout(r, 40));
+    const updatePromise = session.update("✅ Verified Name: Test User", {
+      action: "upload_document",
+      keepMessage: true,
+    });
+    // Finish the slow in-flight spinner frame after update() was called.
+    setTimeout(() => resolveSpin?.(), 20);
+    await updatePromise;
+    await session.cleanup();
+    assert.equal(editOrder[editOrder.length - 1], "✅ Verified Name: Test User");
+  });
+
   await test("keep-alive action timer sends typing repeatedly until cleanup", async () => {
     const { calls, transport } = makeMockTransport();
     const session = new TelegramLoadingSession({ chatId: 55, transport, actionIntervalMs: 30, maxHoldMs: 0 });
