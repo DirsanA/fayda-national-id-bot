@@ -1580,27 +1580,6 @@ async function handleTelegramUpdateInner(update: any) {
       if (chosen === "color" || chosen === "bw") {
         const activeSession = getSession(cbUserId, cbChatId);
         const setupFlow = activeSession.setupFlow;
-
-        if (setupFlow === "print" && activeSession.fanNumber && !activeSession.pendingVerifiedIdData) {
-          if (!acquireUserLock(cbUserId)) return;
-          try {
-            const lockedSession = getSession(cbUserId, cbChatId);
-            if (
-              lockedSession.setupFlow !== "print" ||
-              !lockedSession.fanNumber ||
-              lockedSession.state !== "SELECTING_PHOTO_STYLE"
-            ) {
-              return;
-            }
-            await updateCustomerPhotoStyle(cbUserId, chosen).catch(() => null);
-            updateSession(cbUserId, { photoStyle: chosen });
-            await sendOtpForPrintFlow(cbUserId, cbChatId, lockedSession.fanNumber);
-          } finally {
-            releaseUserLock(cbUserId);
-          }
-          return;
-        }
-
         await updateCustomerPhotoStyle(cbUserId, chosen).catch(() => null);
         updateSession(cbUserId, {
           photoStyle: chosen,
@@ -2022,17 +2001,7 @@ async function handleTelegramUpdateInner(update: any) {
         return;
       }
 
-      clearSessionData(userId);
-      updateSession(userId, {
-        state: "WAITING_FOR_FAN",
-        chatId,
-        setupFlow: "print",
-      });
-      await sendTelegramMessage(
-        chatId,
-        `🪪 *Fayda National ID Verification*\n\nAvailable verifications: *${availablePoints}*\n\nPlease enter your *16-digit Fayda FAN number* (e.g. \`4952 8025 7094 3927\` or without spaces):`,
-        { reply_markup: MAIN_MENU_KEYBOARD }
-      );
+      await startCardSetupFlow(userId, chatId, "print");
       return;
     }
 
@@ -2090,53 +2059,7 @@ async function handleTelegramUpdateInner(update: any) {
           return;
         }
 
-        // If the user is retrying FAN entry after an OTP request failure, their
-        // template and photo style are already selected for this session.
-        if (session.fanNumber && session.setupFlow === "print") {
-          await sendOtpForPrintFlow(userId, chatId, cleanFan);
-          return;
-        }
-
-        // Authorize customer verification balance before showing template previews
-        const customer = await findCustomerByTelegramId(userId).catch(() => null);
-        const availableQuota = customer && typeof customer.balance === "number" ? customer.balance : 0;
-
-        if (!customer || availableQuota <= 0) {
-          clearSessionData(userId);
-          await sendTelegramMessage(
-            chatId,
-            buildInsufficientBalanceMessage(userId),
-            { reply_markup: MAIN_MENU_KEYBOARD }
-          );
-          return;
-        }
-
-        updateSession(userId, {
-          state: "SELECTING_TEMPLATE",
-          chatId,
-          setupFlow: "print",
-          fanNumber: cleanFan,
-          faydaSession: undefined,
-          phone: undefined,
-          activeRequestId: undefined,
-        });
-
-        try {
-          await updateActiveTelegramLoading(
-            chatId,
-            "Step 1 of 2: Please choose your card template. You will choose Dark/Color next.",
-            { action: "upload_photo", keepMessage: true }
-          );
-          await sendTemplatePreviewSelection(chatId);
-        } catch (error) {
-          clearSessionData(userId);
-          console.error(`[Telegram card setup] Template selection failed for user ${userId}:`, error);
-          await sendTelegramPlainMessage(
-            chatId,
-            "⚠️ Template selection is temporarily unavailable. Please try again.",
-            { reply_markup: MAIN_MENU_KEYBOARD }
-          );
-        }
+        await sendOtpForPrintFlow(userId, chatId, cleanFan);
         break;
       }
 
