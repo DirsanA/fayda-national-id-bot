@@ -6,7 +6,9 @@ export const TELEGRAM_TIMEOUT_MESSAGE =
 export const TELEGRAM_GENERIC_ERROR_MESSAGE =
   "\u26a0\ufe0f Something went wrong while processing your request. Please try again.";
 
-export const DEFAULT_DEFERRED_LOADING_MS = 350;
+export const DEFAULT_DEFERRED_LOADING_MS = 0;
+export const DEFAULT_SPINNER_INTERVAL_MS = 1200;
+const HOURGLASS_FRAMES = ["\u23f3", "\u231b"] as const;
 
 export type TelegramChatAction = "typing" | "upload_photo" | "upload_document";
 
@@ -30,6 +32,7 @@ export interface TelegramLoadingSessionOptions {
   action?: TelegramChatAction;
   delayMs?: number;
   actionIntervalMs?: number;
+  spinIntervalMs?: number;
   maxHoldMs?: number;
   preserveReplyKeyboard?: boolean;
 }
@@ -55,47 +58,12 @@ export function isStartOrRestartCommand(update: any): boolean {
 
 /**
  * Returns the delay before displaying the loading indicator.
- * Fast commands wait briefly (350ms) so responses delivered in one round-trip
- * skip loading message + typing + edit overhead completely.
- * Known slow operations (PDF uploads, OTP/media callbacks, previews) start at 0ms.
+ * Always 0ms so every valid Telegram menu touch / command shows the loading
+ * indicator immediately in parallel with DB/API work (non-blocking).
  */
 export function getLoadingDelayMsForUpdate(update: any): number {
-  if (!update || typeof update !== "object") return DEFAULT_DEFERRED_LOADING_MS;
-
-  if (update.callback_query) {
-    const data = String(update.callback_query.data || "");
-    if (
-      data.startsWith("demo_card:render") ||
-      data.startsWith("demo_card:to_template") ||
-      data.startsWith("set_template:") ||
-      data.startsWith("set_photo_style:")
-    ) {
-      return 0;
-    }
-    return DEFAULT_DEFERRED_LOADING_MS;
-  }
-
-  const message = update.message || update.edited_message;
-  if (!message) return DEFAULT_DEFERRED_LOADING_MS;
-  if (message.document || (Array.isArray(message.photo) && message.photo.length > 0)) {
-    return 0;
-  }
-
-  const text = typeof message.text === "string" ? message.text.trim() : "";
-  if (
-    text === "🎨 Card Template" ||
-    text === "/template" ||
-    text === "/templates" ||
-    text === "🎨 Dark / Color" ||
-    text === "🖼 Photo Style" ||
-    text === "/photo" ||
-    text === "/photostyle" ||
-    /^\d{6}$/.test(text.replace(/[\s-]/g, ""))
-  ) {
-    return 0;
-  }
-
-  return DEFAULT_DEFERRED_LOADING_MS;
+  void update;
+  return 0;
 }
 
 export function getTelegramUpdateChatId(update: any): number | null {
@@ -137,6 +105,7 @@ export class TelegramLoadingSession {
   private readonly text: string;
   private readonly delayMs: number;
   private readonly actionIntervalMs: number;
+  private readonly spinIntervalMs: number;
   private readonly maxHoldMs: number;
 
   private state: LoadingSessionState = "idle";
@@ -146,15 +115,22 @@ export class TelegramLoadingSession {
   private action: TelegramChatAction;
   private hasSentMedia = false;
   private actionTimer: NodeJS.Timeout | null = null;
+  private spinTimer: NodeJS.Timeout | null = null;
+  private inFlightSpin: Promise<void> | null = null;
   private safetyTimer: NodeJS.Timeout | null = null;
+  private currentText: string;
+  private currentParseMode: "Markdown" | undefined;
+  private spinFrame = 0;
 
   constructor(options: TelegramLoadingSessionOptions) {
     this.chatId = options.chatId;
     this.transport = options.transport;
     this.text = options.text ?? TELEGRAM_LOADING_MESSAGE;
+    this.currentText = this.text;
     this.action = options.action ?? "typing";
     this.delayMs = Math.max(0, options.delayMs ?? 0);
     this.actionIntervalMs = options.actionIntervalMs ?? 4500;
+    this.spinIntervalMs = options.spinIntervalMs ?? DEFAULT_SPINNER_INTERVAL_MS;
     this.maxHoldMs = options.maxHoldMs ?? 240_000;
     this.preserveReplyKeyboard = Boolean(options.preserveReplyKeyboard);
   }
@@ -235,6 +211,7 @@ export class TelegramLoadingSession {
         if (typeof id === "number") {
           if (this.state === "active") {
             this.messageId = id;
+            this.startSpinner();
           }
           return id;
         }
@@ -303,6 +280,9 @@ export class TelegramLoadingSession {
           if (typeof id === "number") {
             if (this.state === "active" && !options?.keepMessage) {
               this.messageId = id;
+              this.currentText = text;
+              this.currentParseMode = options?.parseMode;
+              this.startSpinner();
             }
             return id;
           }
@@ -337,8 +317,13 @@ export class TelegramLoadingSession {
       );
       if (res?.ok) {
         if (options?.keepMessage) {
+          this.stopSpinner();
           this.messageId = null;
           this.sendPromise = null;
+        } else {
+          this.currentText = text;
+          this.currentParseMode = options?.parseMode;
+          this.startSpinner();
         }
         return true;
       }
@@ -363,10 +348,12 @@ export class TelegramLoadingSession {
     // cannot race with the final response.
     this.state = "completed";
     this.clearTimers();
+    const pendingSpin = this.inFlightSpin;
     const pendingSend = this.sendPromise;
     let msgId = this.messageId;
     this.messageId = null;
     this.sendPromise = null;
+    if (pendingSpin) await pendingSpin;
 
     // Fast path: loading message was never sent (deferred timer cancelled in time).
     // Deliver the final response directly in a single Telegram API round-trip!
@@ -497,7 +484,52 @@ export class TelegramLoadingSession {
     }
   }
 
+  private startSpinner(): void {
+    this.stopSpinner();
+    if (this.state !== "active" || this.spinIntervalMs <= 0) return;
+    if (!this.currentText.startsWith(HOURGLASS_FRAMES[0]) && !this.currentText.startsWith(HOURGLASS_FRAMES[1])) {
+      return;
+    }
+
+    this.spinFrame = this.currentText.startsWith(HOURGLASS_FRAMES[1]) ? 1 : 0;
+    this.spinTimer = setInterval(() => {
+      if (this.state !== "active" || this.messageId === null) {
+        this.stopSpinner();
+        return;
+      }
+      if (this.inFlightSpin) return;
+      this.spinFrame = (this.spinFrame + 1) % HOURGLASS_FRAMES.length;
+      const nextText = HOURGLASS_FRAMES[this.spinFrame] + this.currentText.slice(1);
+      const targetId = this.messageId;
+      const spinReq = this.transport
+        .edit(this.chatId, targetId, nextText, {}, this.currentParseMode)
+        .then((res) => {
+          if (!res?.ok) {
+            this.stopSpinner();
+          }
+        })
+        .catch(() => {
+          this.stopSpinner();
+        })
+        .finally(() => {
+          if (this.inFlightSpin === spinReq) {
+            this.inFlightSpin = null;
+          }
+        });
+      this.inFlightSpin = spinReq;
+    }, this.spinIntervalMs);
+    this.spinTimer.unref?.();
+  }
+
+  private stopSpinner(): void {
+    if (this.spinTimer) {
+      clearInterval(this.spinTimer);
+      this.spinTimer = null;
+    }
+  }
+
   private clearTimers(): void {
+    this.stopSpinner();
     if (this.delayTimer) {
       clearTimeout(this.delayTimer);
       this.delayTimer = null;

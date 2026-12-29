@@ -893,7 +893,8 @@ async function renderAndDeliverVerifiedCard(
   userId: number,
   chatId: number,
   idData: EthiopianIdData,
-  generationId?: string
+  generationId?: string,
+  options?: { skipStatusMessage?: boolean }
 ): Promise<void> {
   const session = getSession(userId, chatId);
   const selectedTemplate: CardTemplateId = session.cardTemplate || "template1";
@@ -911,11 +912,15 @@ async function renderAndDeliverVerifiedCard(
       }, 4500);
 
   try {
-    await updateActiveTelegramLoading(
-      chatId,
-      `✅ Template ${selectedTemplate.replace("template", "")} and ${selectedPhotoStyle === "bw" ? "Dark" : "Color"} selected. Generating your card...`,
-      { action: actionType, parseMode: "Markdown" }
-    );
+    if (options?.skipStatusMessage) {
+      await sendTelegramAction(chatId, actionType);
+    } else {
+      await updateActiveTelegramLoading(
+        chatId,
+        `✅ Template ${selectedTemplate.replace("template", "")} and ${selectedPhotoStyle === "bw" ? "Dark" : "Color"} selected. Generating your card...`,
+        { action: actionType, parseMode: "Markdown" }
+      );
+    }
 
     const { renderCombinedCardBuffer } = await import("@/lib/telegram/card-renderer");
     const renderStartedAt = performance.now();
@@ -1580,13 +1585,16 @@ async function handleTelegramUpdateInner(update: any) {
       if (chosen === "color" || chosen === "bw") {
         const activeSession = getSession(cbUserId, cbChatId);
         const setupFlow = activeSession.setupFlow;
-        await updateCustomerPhotoStyle(cbUserId, chosen).catch(() => null);
+        const styleLabel = chosen === "bw" ? "Dark" : "Color";
+        const templateLabel = (activeSession.cardTemplate || "template1").replace("template", "Template ");
+        const persistStyle = updateCustomerPhotoStyle(cbUserId, chosen).catch(() => null);
         updateSession(cbUserId, {
           photoStyle: chosen,
           state: setupFlow === "print" ? "WAITING_FOR_FAN" : setupFlow === "pdf" ? "WAITING_FOR_PDF" : activeSession.state,
         });
 
         if (setupFlow === "print" && activeSession.pendingVerifiedIdData) {
+          await persistStyle;
           const genId = `gen-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
           updateSession(cbUserId, { state: "GENERATING_CARD", setupFlow: "print", activeRequestId: genId });
           await renderAndDeliverVerifiedCard(cbUserId, cbChatId, activeSession.pendingVerifiedIdData, genId);
@@ -1594,27 +1602,36 @@ async function handleTelegramUpdateInner(update: any) {
         }
 
         if (setupFlow === "print") {
-          await sendTelegramMessage(
-            cbChatId,
-            "✅ Step 2 of 2 complete. Now enter the 16-digit Fayda FAN number.",
-            { reply_markup: MAIN_MENU_KEYBOARD }
-          );
+          await Promise.all([
+            persistStyle,
+            sendTelegramPlainMessage(
+              cbChatId,
+              `✅ You selected ${templateLabel} and ${styleLabel}.\n\nEnter your 16-digit Fayda FAN number.`,
+              { reply_markup: MAIN_MENU_KEYBOARD }
+            ),
+          ]);
           return;
         }
         if (setupFlow === "pdf") {
-          await sendTelegramPlainMessage(
-            cbChatId,
-            "✅ Step 2 of 2 complete. Now upload the PDF document.",
-            { reply_markup: MAIN_MENU_KEYBOARD }
-          );
+          await Promise.all([
+            persistStyle,
+            sendTelegramPlainMessage(
+              cbChatId,
+              `✅ You selected ${templateLabel} and ${styleLabel}.\n\nNow upload the PDF document.`,
+              { reply_markup: MAIN_MENU_KEYBOARD }
+            ),
+          ]);
           return;
         }
 
-        await sendTelegramMessage(
-          cbChatId,
-          `🎨 *Photo Style Updated!*\n\nYour cards will now use *${chosen === "bw" ? "Dark" : "Color"}* portrait photos.\n\nTap *🪪 Print ID Card* to generate a card.`,
-          { reply_markup: MAIN_MENU_KEYBOARD }
-        );
+        await Promise.all([
+          persistStyle,
+          sendTelegramMessage(
+            cbChatId,
+            `✅ You selected *${styleLabel}* photo style.`,
+            { reply_markup: MAIN_MENU_KEYBOARD }
+          ),
+        ]);
       }
       return;
     }
@@ -1624,16 +1641,20 @@ async function handleTelegramUpdateInner(update: any) {
       if (["template1", "template2", "template3", "template4", "template5"].includes(chosen)) {
         const activeSession = getSession(cbUserId, cbChatId);
         const setupFlow = activeSession.setupFlow;
-        await updateCustomerCardTemplate(cbUserId, chosen).catch(() => null);
+        const persistTemplate = updateCustomerCardTemplate(cbUserId, chosen).catch(() => null);
         updateSession(cbUserId, { cardTemplate: chosen });
 
         if (setupFlow === "print" || setupFlow === "pdf") {
+          const templateNum = chosen.replace("template", "");
           updateSession(cbUserId, { state: "SELECTING_PHOTO_STYLE", setupFlow });
-          await updateActiveTelegramLoading(
-            cbChatId,
-            "Step 2 of 2: Please choose Color or Dark photo style.",
-            { action: "upload_photo", keepMessage: true }
-          );
+          await Promise.all([
+            persistTemplate,
+            updateActiveTelegramLoading(
+              cbChatId,
+              `✅ You selected Template ${templateNum}.\nStep 2 of 2: Choose Color or Dark.`,
+              { action: "upload_photo", keepMessage: true }
+            ),
+          ]);
           try {
             await sendPhotoStylePreviewSelection(cbChatId);
           } catch (error) {
@@ -1656,10 +1677,11 @@ async function handleTelegramUpdateInner(update: any) {
           template5: "Template 5 (Custom Front 5)",
         };
 
+        await persistTemplate;
         if (cbChatId) {
           await sendTelegramMessage(
             cbChatId,
-            `🎨 *Template Updated!*\n\nYour ID cards will now be rendered using *${templateNames[chosen] || chosen}*.\n\nTap *🪪 Print ID Card* to generate cards.`,
+            `✅ You selected *${templateNames[chosen] || chosen}*.`,
             { reply_markup: MAIN_MENU_KEYBOARD }
           );
         }
@@ -2151,7 +2173,21 @@ async function handleTelegramUpdateInner(update: any) {
             activeRequestId: genId,
           });
           if (actionTimer) clearInterval(actionTimer);
-          await renderAndDeliverVerifiedCard(userId, chatId, idData, genId);
+          // Immediately show the verified name in its own message before card rendering.
+          const verifiedName = [
+            idData.fullNameEnglish?.trim(),
+            idData.fullNameAmharic?.trim() ? `(${idData.fullNameAmharic.trim()})` : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          await updateActiveTelegramLoading(
+            chatId,
+            `✅ Verified Name: ${verifiedName || "Verified"}`,
+            { action: "upload_document", keepMessage: true }
+          );
+          await renderAndDeliverVerifiedCard(userId, chatId, idData, genId, {
+            skipStatusMessage: true,
+          });
           return;
 
           /*

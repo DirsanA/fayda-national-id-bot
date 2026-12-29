@@ -297,6 +297,27 @@ try {
     assert.ok(calls.some((c) => c.op === "edit" && c.text === TELEGRAM_TIMEOUT_MESSAGE));
   });
 
+  await test("hourglass spinner rotates between ⏳ and ⌛ and stops cleanly on cleanup", async () => {
+    const { calls, transport } = makeMockTransport();
+    const session = new TelegramLoadingSession({
+      chatId: 58,
+      transport,
+      actionIntervalMs: 0,
+      spinIntervalMs: 30,
+      maxHoldMs: 0,
+    });
+    await session.start();
+    await new Promise((r) => setTimeout(r, 110));
+    await session.cleanup();
+    const edits = calls.filter((c) => c.op === "edit").map((c) => c.text);
+    assert.ok(edits.length >= 2, `Expected >= 2 spinner edits, got ${edits.length}`);
+    assert.equal(edits[0], "⌛ Processing your request...");
+    assert.equal(edits[1], "⏳ Processing your request...");
+    const editsAfterCleanup = calls.filter((c) => c.op === "edit").length;
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(calls.filter((c) => c.op === "edit").length, editsAfterCleanup);
+  });
+
   await test("keep-alive action timer sends typing repeatedly until cleanup", async () => {
     const { calls, transport } = makeMockTransport();
     const session = new TelegramLoadingSession({ chatId: 55, transport, actionIntervalMs: 30, maxHoldMs: 0 });
@@ -485,13 +506,17 @@ try {
       assert.ok(requests.some((r) => r.method === "deleteMessage" && r.body.message_id === 900));
     });
 
-    await test("telegram-api end-to-end: fast /balance skips loading round-trip completely", async () => {
+    await test("telegram-api end-to-end: menu /balance shows loading immediately (0ms) and replaces in-place", async () => {
       const requests = [];
+      let nextMsgId = 950;
       globalThis.fetch = async (url, init) => {
         const method = String(url).split("/").pop();
         const body = init?.body && typeof init.body === "string" ? JSON.parse(init.body) : null;
         requests.push({ method, body });
-        return new Response(JSON.stringify({ ok: true, result: { message_id: 950 } }), { status: 200 });
+        if (method === "sendMessage") {
+          return new Response(JSON.stringify({ ok: true, result: { message_id: nextMsgId++ } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: body?.message_id ?? 950 } }), { status: 200 });
       };
 
       const session = telegramApi.createTelegramLoadingSession({
@@ -506,9 +531,47 @@ try {
       });
       await session.cleanup();
 
+      const loadingSend = requests.find((r) => r.method === "sendMessage");
+      assert.ok(loadingSend);
+      assert.equal(loadingSend.body.text, TELEGRAM_LOADING_MESSAGE);
+      const edit = requests.find((r) => r.method === "editMessageText");
+      assert.ok(edit);
+      assert.equal(edit.body.text, "💰 Balance: 5");
+    });
+
+    await test("telegram-api end-to-end: explicit delayMs skips loading round-trip for fast replies", async () => {
+      const requests = [];
+      globalThis.fetch = async (url, init) => {
+        const method = String(url).split("/").pop();
+        const body = init?.body && typeof init.body === "string" ? JSON.parse(init.body) : null;
+        requests.push({ method, body });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 951 } }), { status: 200 });
+      };
+
+      const session = new TelegramLoadingSession({
+        chatId: 888,
+        delayMs: 350,
+        actionIntervalMs: 0,
+        maxHoldMs: 0,
+        transport: {
+          send: async (chatId, text) => {
+            requests.push({ method: "sendLoading", body: { chatId, text } });
+            return { ok: true, result: { message_id: 952 } };
+          },
+          edit: async () => ({ ok: true }),
+          remove: async () => ({ ok: true }),
+          sendAction: async () => ({ ok: true }),
+        },
+      });
+      await session.start();
+      await runWithTelegramLoading(session, async () => {
+        await telegramApi.sendTelegramMessage(888, "Fast reply");
+      });
+      await session.cleanup();
+
       assert.equal(requests.length, 1);
       assert.equal(requests[0].method, "sendMessage");
-      assert.equal(requests[0].body.text, "💰 Balance: 5");
+      assert.equal(requests[0].body.text, "Fast reply");
     });
 
     await test("telegram-api end-to-end: 403 blocked user does not trigger plain-text fallback", async () => {
