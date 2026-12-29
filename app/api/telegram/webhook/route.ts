@@ -1,6 +1,8 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { claimTelegramUpdate } from "@/lib/models/telegram-update";
 import { logPerf, runWithPerfContext } from "@/lib/perf";
+import { createTelegramLoadingSession } from "@/lib/telegram/telegram-api";
+import { TELEGRAM_GENERIC_ERROR_MESSAGE } from "@/lib/telegram/loading";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -108,6 +110,13 @@ export async function POST(req: NextRequest) {
           },
           async () => {
             const workStartedAt = performance.now();
+            // Start the loading indicator immediately before MongoDB dedupe,
+            // session hydration, module loading, or any business logic.
+            const loadingSession = createTelegramLoadingSession(update);
+            if (loadingSession) {
+              void loadingSession.start();
+            }
+
             // Overlap cold-start module import with durable MongoDB update claim.
             const botServicePromise = import("@/lib/telegram/bot-service");
 
@@ -126,6 +135,7 @@ export async function POST(req: NextRequest) {
                   claimed: claimed === true,
                 });
                 if (claimed === false) {
+                  await loadingSession?.cleanup();
                   logPerf("telegram_update_deduped_durable", performance.now() - workStartedAt, true, {
                     operation: opLabel,
                   });
@@ -142,12 +152,14 @@ export async function POST(req: NextRequest) {
             let handlerOk = true;
             try {
               const { handleTelegramUpdate } = await botServicePromise;
-              await handleTelegramUpdate(update);
+              await handleTelegramUpdate(update, undefined, loadingSession ?? undefined);
             } catch (handlerErr: unknown) {
               handlerOk = false;
+              await loadingSession?.replaceWithError(TELEGRAM_GENERIC_ERROR_MESSAGE);
               const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
               console.error(`[Telegram Webhook] ${updateType === "callback_query" ? "Callback handler" : "Update handler"} failed:`, msg);
             } finally {
+              await loadingSession?.cleanup();
               logPerf("telegram_update_handler_ms", performance.now() - workStartedAt, handlerOk, {
                 operation: opLabel,
               });

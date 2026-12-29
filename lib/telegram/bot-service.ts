@@ -25,6 +25,7 @@ import {
   hasActiveTelegramLoading,
   runWithTelegramLoading,
   TELEGRAM_GENERIC_ERROR_MESSAGE,
+  type TelegramLoadingSession,
 } from "@/lib/telegram/loading";
 import { logPerf } from "@/lib/perf";
 
@@ -196,12 +197,42 @@ function buildRechargeInstructionsMessage(userId: number): string {
   return msg;
 }
 
+function buildAccountNotRegisteredMessage(userId: number): string {
+  const config = getPaymentConfig();
+  const safeAdminUsername = (config.adminUsername || "AIassiter").replace(/[_*`\[\]]/g, "\\$&");
+  return (
+    `⚠️ *Account Not Registered*\n\n` +
+    `Your Telegram account is not yet registered in our verification system.\n\n` +
+    `Please contact our administrator to activate your account and allocate verification credits:\n\n` +
+    `👤 *Admin Contact:* @${safeAdminUsername}\n` +
+    `🆔 *Your Telegram User ID:* \`${userId}\`\n\n` +
+    `_Once registered by the administrator, your assigned verification balance will appear here._`
+  );
+}
+
 function buildInsufficientBalanceMessage(userId: number): string {
   return (
-    "⚠️ *Insufficient Balance*\n\n" +
-    "Your verification balance is insufficient to print your ID card.\n\n" +
+    "⚠️ *Your points balance is 0.*\n\n" +
+    "Please contact the administrator to recharge your points.\n\n" +
     buildRechargeInstructionsMessage(userId)
   );
+}
+
+function buildBalanceLookupErrorMessage(): string {
+  return "⚠️ Could not check your balance right now. Please try again in a moment.";
+}
+
+async function lookupCustomerSafely(userId: number): Promise<
+  | { ok: true; customer: Awaited<ReturnType<typeof findCustomerByTelegramId>> }
+  | { ok: false }
+> {
+  try {
+    const customer = await findCustomerByTelegramId(userId);
+    return { ok: true, customer };
+  } catch (error) {
+    console.error(`[Balance] Customer lookup failed for user ${userId}:`, error);
+    return { ok: false };
+  }
 }
 
 function buildInsufficientPdfBalanceMessage(userId: number): string {
@@ -255,7 +286,7 @@ async function getBalanceForReply(userId: number) {
       5000
     );
     if (!summary) {
-      return { customer: null, pdfBalance: EMPTY_PDF_BALANCE };
+      return { ok: false as const, customer: null, pdfBalance: EMPTY_PDF_BALANCE };
     }
     const c = summary.customer;
     const hasInitializedPdfFields = Boolean(
@@ -269,14 +300,14 @@ async function getBalanceForReply(userId: number) {
         typeof c.pdfSuccessfulExtractions === "number"
     );
     if (hasInitializedPdfFields) {
-      return summary;
+      return { ok: true as const, ...summary };
     }
     // Brand-new or legacy uninitialized customer: initialize PDF allowance once.
     const pdfBalance = await getPdfBalanceForReply(userId);
-    return { customer: c, pdfBalance };
+    return { ok: true as const, customer: c, pdfBalance };
   } catch (error) {
     console.error(`[Balance] Combined balance lookup failed for user ${userId}:`, error);
-    return { customer: null, pdfBalance: EMPTY_PDF_BALANCE };
+    return { ok: false as const, customer: null, pdfBalance: EMPTY_PDF_BALANCE };
   }
 }
 
@@ -984,10 +1015,23 @@ async function sendOtpForPrintFlow(
   cleanFan: string
 ): Promise<void> {
   // Authorize customer verification balance
-  const customer = await findCustomerByTelegramId(userId).catch(() => null);
-  const availableQuota = customer && typeof customer.balance === "number" ? customer.balance : 0;
-
-  if (!customer || availableQuota <= 0) {
+  const lookup = await lookupCustomerSafely(userId);
+  if (!lookup.ok) {
+    await sendTelegramMessage(chatId, buildBalanceLookupErrorMessage(), {
+      reply_markup: MAIN_MENU_KEYBOARD,
+    });
+    return;
+  }
+  const customer = lookup.customer;
+  if (!customer) {
+    clearSessionData(userId);
+    await sendTelegramMessage(chatId, buildAccountNotRegisteredMessage(userId), {
+      reply_markup: MAIN_MENU_KEYBOARD,
+    });
+    return;
+  }
+  const availableQuota = typeof customer.balance === "number" ? customer.balance : 0;
+  if (availableQuota <= 0) {
     clearSessionData(userId);
     await sendTelegramMessage(
       chatId,
@@ -1544,7 +1588,8 @@ async function forwardPaymentScreenshotToAdmin(
 // Main Telegram Update Handler
 export async function handleTelegramUpdate(
   update: any,
-  existingStopLoading?: () => Promise<void>
+  existingStopLoading?: () => Promise<void>,
+  existingLoadingSession?: TelegramLoadingSession
 ) {
   if (existingStopLoading) {
     try {
@@ -1555,7 +1600,7 @@ export async function handleTelegramUpdate(
     return;
   }
 
-  const loadingSession = createTelegramLoadingSession(update);
+  const loadingSession = existingLoadingSession ?? createTelegramLoadingSession(update);
   if (!loadingSession) {
     await handleTelegramUpdateInner(update);
     return;
@@ -2033,21 +2078,19 @@ async function handleTelegramUpdateInner(update: any) {
   ) {
     // Single authoritative MongoDB query returns both verification balance and
     // PDF entitlement summary (50% fewer DB round-trips, zero financial caching).
-    const { customer, pdfBalance } = await getBalanceForReply(userId);
+    const { ok: lookupOk, customer, pdfBalance } = await getBalanceForReply(userId);
 
-    // If the customer has no registered account, display a clear message asking them to contact the admin
+    // Never report "Account Not Registered" on a transient DB error or timeout.
+    if (!lookupOk) {
+      await sendTelegramMessage(chatId, buildBalanceLookupErrorMessage(), {
+        reply_markup: MAIN_MENU_KEYBOARD,
+      });
+      return;
+    }
+
+    // Only show "Account Not Registered" when the customer genuinely does not exist.
     if (!customer) {
-      const config = getPaymentConfig();
-      const safeAdminUsername = (config.adminUsername || "AIassiter").replace(/[_*`\[\]]/g, "\\$&");
-      const notRegisteredMsg =
-        `⚠️ *Account Not Registered*\n\n` +
-        `Your Telegram account is not yet registered in our verification system.\n\n` +
-        `Please contact our administrator to activate your account and allocate verification credits:\n\n` +
-        `👤 *Admin Contact:* @${safeAdminUsername}\n` +
-        `🆔 *Your Telegram User ID:* \`${userId}\`\n\n` +
-        `_Once registered by the administrator, your assigned verification balance will appear here._`;
-
-      const completeBalanceMsg = notRegisteredMsg +
+      const completeBalanceMsg = buildAccountNotRegisteredMessage(userId) +
         `\n\n📄 *PDF Extraction Balance / የPDF ማውጣት ሂሳብ*\n` +
       `• *PDF generations available / ቀሪ የPDF ማመንጫዎች:* ${pdfBalance.totalAvailable}\n` +
       `• *Successful PDF generations / በተሳካ ሁኔታ የተፈጠሩ PDF ሰነዶች:* ${pdfBalance.pdfSuccessfulExtractions}`;
@@ -2077,8 +2120,8 @@ async function handleTelegramUpdateInner(update: any) {
 
     if (remainingVerifications <= 0) {
       balanceMsg +=
-        `\n⚠️ *Your verification balance is 0.*\n` +
-        `To verify and print Fayda ID cards, please top up your balance.\n\n` +
+        `\n\n⚠️ *Your points balance is 0.*\n` +
+        `Please contact the administrator to recharge your points.\n\n` +
         `💳 *How to Recharge:*\n` +
         `Tap *💳 Recharge (Upload Receipt)* below or send your payment screenshot directly into this chat anytime!`;
     } else {
@@ -2136,10 +2179,23 @@ async function handleTelegramUpdateInner(update: any) {
       }
 
       // Check customer registration and balance
-      const customer = await findCustomerByTelegramId(userId).catch(() => null);
-      const availablePoints = customer && typeof customer.balance === "number" ? customer.balance : 0;
-
-      if (!customer || availablePoints <= 0) {
+      const lookup = await lookupCustomerSafely(userId);
+      if (!lookup.ok) {
+        await sendTelegramMessage(chatId, buildBalanceLookupErrorMessage(), {
+          reply_markup: MAIN_MENU_KEYBOARD,
+        });
+        return;
+      }
+      const customer = lookup.customer;
+      if (!customer) {
+        clearSessionData(userId);
+        await sendTelegramMessage(chatId, buildAccountNotRegisteredMessage(userId), {
+          reply_markup: MAIN_MENU_KEYBOARD,
+        });
+        return;
+      }
+      const availablePoints = typeof customer.balance === "number" ? customer.balance : 0;
+      if (availablePoints <= 0) {
         clearSessionData(userId);
         await sendTelegramMessage(
           chatId,
