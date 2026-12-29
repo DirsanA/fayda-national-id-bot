@@ -1,4 +1,5 @@
 node_modules/
+pdf-worker/dist/
 .next/
 out/
 coverage/

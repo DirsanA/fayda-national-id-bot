@@ -2,7 +2,7 @@ import path from "path";
 import fs from "fs";
 import { createCanvas, loadImage, GlobalFonts, Image } from "@napi-rs/canvas";
 import type { CardPhotoStyle, EthiopianIdData } from "@/types/id-card";
-import { formatGregorianDate } from "@/lib/pdf/generate-landscape";
+import { formatGregorianDate } from "@/lib/date-utils";
 import {
   buildGeneratedQrPayload,
   generateQrCodeDataUrl,
@@ -24,8 +24,35 @@ const FRONT_TEXT_SIZES = {
   dateOfExpiry: 27,
 } as const;
 
+const resolvedAssetPathCache = new Map<string, string>();
+
+function resolvePublicAssetPath(...segments: string[]): string {
+  const cacheKey = segments.join("\u0000");
+  const cached = resolvedAssetPathCache.get(cacheKey);
+  if (cached) return cached;
+  const candidates = [
+    ...(process.env.PDF_WORKER_PUBLIC_DIR
+      ? [path.resolve(process.env.PDF_WORKER_PUBLIC_DIR, ...segments)]
+      : []),
+    path.join(process.cwd(), "public", ...segments),
+    path.resolve(process.cwd(), "dist", "public", ...segments),
+    path.resolve(process.cwd(), "..", "public", ...segments),
+    path.resolve(__dirname, "public", ...segments),
+    path.resolve(__dirname, "..", "..", "public", ...segments),
+  ];
+  let resolved = candidates[0];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      resolved = candidate;
+      break;
+    }
+  }
+  resolvedAssetPathCache.set(cacheKey, resolved);
+  return resolved;
+}
+
 function assertAndRegisterFrontFonts() {
-  const fontsDir = path.join(process.cwd(), "public", "fonts");
+  const fontsDir = resolvePublicAssetPath("fonts");
   const arimoBoldPath = path.join(fontsDir, "Arimo-Bold.ttf");
   const ethBoldPath = path.join(fontsDir, "NotoSansEthiopic-Bold.ttf");
   const ethLegacyPath = path.join(fontsDir, "NotoSansEthiopic.ttf");
@@ -138,6 +165,24 @@ const ETHIOPIC_RUN_RE = /([\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]+)/g;
  *   reinforced with a subtle round-joined same-color stroke so visual weight matches
  *   the bold card headers identically on Windows and Linux serverless runtimes.
  */
+const measureTextWidthCache = new Map<string, number>();
+
+function measureTextWidthCached(ctx: any, font: string, seg: string): number {
+  const key = `${font}\u0000${seg}`;
+  const hit = measureTextWidthCache.get(key);
+  if (hit !== undefined) return hit;
+  ctx.font = font;
+  const width = ctx.measureText(seg).width;
+  if (measureTextWidthCache.size >= 4096) {
+    const oldest = measureTextWidthCache.keys().next().value;
+    if (oldest !== undefined) measureTextWidthCache.delete(oldest);
+  }
+  measureTextWidthCache.set(key, width);
+  return width;
+}
+
+const ETHIOPIC_CHAR_RE = /[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]/;
+
 function drawSmartBoldText(
   ctx: any,
   text: string,
@@ -166,18 +211,19 @@ function drawSmartBoldText(
   } = options;
 
   const segments = text.split(ETHIOPIC_RUN_RE).filter((s) => s.length > 0);
+  const segmentFlags = segments.map((seg) => ETHIOPIC_CHAR_RE.test(seg));
   const measureAt = (fontSize: number) => {
-    const measured = segments.map((seg) => {
-      const isEth = /[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]/.test(seg);
-      ctx.font = isEth
+    let totalWidth = 0;
+    const measured = segments.map((seg, idx) => {
+      const isEth = segmentFlags[idx];
+      const font = isEth
         ? `bold ${fontSize}px NotoSansEthiopic, ${latinFont}`
         : `bold ${fontSize}px ${latinFont}`;
-      return { seg, isEth, width: ctx.measureText(seg).width };
+      const width = measureTextWidthCached(ctx, font, seg);
+      totalWidth += width;
+      return { seg, isEth, width };
     });
-    return {
-      measured,
-      totalWidth: measured.reduce((sum, m) => sum + m.width, 0),
-    };
+    return { measured, totalWidth };
   };
 
   let effectiveSize = size;
@@ -256,12 +302,13 @@ function drawBundledBoldText(
   const { color = "#020617", maxWidth, minSize = 11, align = "left" } = options;
 
   const segments = text.split(ETHIOPIC_RUN_RE).filter((s) => s.length > 0);
+  const segmentFlags = segments.map((seg) => ETHIOPIC_CHAR_RE.test(seg));
   const measureAt = (fontSize: number) => {
     let total = 0;
-    const measured = segments.map((seg) => {
-      const isEth = /[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]/.test(seg);
-      ctx.font = `${fontSize}px ${isEth ? FRONT_ETHIOPIC_FONT_FAMILY : FRONT_LATIN_FONT_FAMILY}`;
-      const width = ctx.measureText(seg).width;
+    const measured = segments.map((seg, idx) => {
+      const isEth = segmentFlags[idx];
+      const font = `${fontSize}px ${isEth ? FRONT_ETHIOPIC_FONT_FAMILY : FRONT_LATIN_FONT_FAMILY}`;
+      const width = measureTextWidthCached(ctx, font, seg);
       total += width;
       return { seg, isEth, width };
     });
@@ -354,6 +401,12 @@ const T56_FRONT_LAYOUT: Record<
  *    light neutral/cool backdrops.
  * 4. Applies 2px alpha feathering + background color decontamination (despill) along edges.
  */
+const LIN_RGB = new Float64Array(256);
+for (let i = 0; i < 256; i++) {
+  const v = i / 255;
+  LIN_RGB[i] = v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+
 function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   const lin = (v: number) => {
     v /= 255;
@@ -482,11 +535,25 @@ function isolateSubjectClean(srcCanvas: any) {
 
   for (let p = 0; p < total; p++) {
     const i = p * 4;
-    const [L, a, b] = rgbToLab(data[i], data[i + 1], data[i + 2]);
+    const lr = LIN_RGB[data[i]];
+    const lg = LIN_RGB[data[i + 1]];
+    const lb = LIN_RGB[data[i + 2]];
+    const x = (lr * 0.4124564 + lg * 0.3575761 + lb * 0.1804375) / 0.95047;
+    const y = lr * 0.2126729 + lg * 0.7151522 + lb * 0.072175;
+    const z = (lr * 0.0193339 + lg * 0.119192 + lb * 0.9503041) / 1.08883;
+    const fx = x > 0.0088564517 ? Math.cbrt(x) : 7.787037 * x + 16 / 116;
+    const fy = y > 0.0088564517 ? Math.cbrt(y) : 7.787037 * y + 16 / 116;
+    const fz = z > 0.0088564517 ? Math.cbrt(z) : 7.787037 * z + 16 / 116;
+    const L = 116 * fy - 16;
+    const a = 500 * (fx - fy);
+    const b = 200 * (fy - fz);
     Lbuf[p] = L;
     Abuf[p] = a;
     Bbuf[p] = b;
-    Dbuf[p] = distLab(L, a, b, bgL, bgA, bgB);
+    const dL = L - bgL;
+    const da = a - bgA;
+    const db = b - bgB;
+    Dbuf[p] = Math.sqrt(dL * dL + chromaWeight * (da * da + db * db));
   }
 
   // Row-wise background luminance estimate with chroma locked to the global backdrop
@@ -515,24 +582,26 @@ function isolateSubjectClean(srcCanvas: any) {
     const rowOff = y * w;
     for (let x = 0; x < w; x++) {
       const p = rowOff + x;
-      const dLocal = distLab(Lbuf[p], Abuf[p], Bbuf[p], rL, bgA, bgB);
+      const dL = Lbuf[p] - rL;
+      const da = Abuf[p] - bgA;
+      const db = Bbuf[p] - bgB;
+      const dLocal = Math.sqrt(dL * dL + chromaWeight * (da * da + db * db));
       LocalDbuf[p] = Math.min(Dbuf[p], dLocal);
     }
   }
 
-  // Protect skin tones only when clearly distinct from the backdrop
-  const isSkin = (p: number) => {
+  const skinMask = new Uint8Array(total);
+  for (let p = 0; p < total; p++) {
+    if (LocalDbuf[p] <= 6.5) continue;
     const i = p * 4;
     const r = data[i], g = data[i + 1], b = data[i + 2];
     const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    if (cb < 76 || cb > 128) continue;
     const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-    return (
-      LocalDbuf[p] > 6.5 &&
-      cb >= 76 && cb <= 128 &&
-      cr >= 133 && cr <= 176 &&
-      Lbuf[p] > 18 && Lbuf[p] < 92
-    );
-  };
+    if (cr < 133 || cr > 176) continue;
+    const L = Lbuf[p];
+    if (L > 18 && L < 92) skinMask[p] = 1;
+  }
 
   // 3. Edge-seeded BFS flood-fill (top + left + right edges across FULL height y = 0..h-1)
   const bgMask = new Uint8Array(total);
@@ -541,9 +610,18 @@ function isolateSubjectClean(srcCanvas: any) {
   let qTail = 0;
 
   const effectiveThresh = isPureWhiteBg ? Math.max(thresh, 13.0) : thresh;
+  const effThresh105 = effectiveThresh * 1.05;
+  const effThresh155 = effectiveThresh * 1.55;
+  const effThresh068 = effectiveThresh * 0.68;
+  const effThresh145 = effectiveThresh * 1.45;
+  const effThresh050 = effectiveThresh * 0.50;
+  const effThresh115 = effectiveThresh * 1.15;
+  const lowerChromaY = h * 0.65;
+  const sideSeedMaxY = h * 0.72;
+  const lowerChromaLimit = Math.max(4.6, mad * 5.0 + 3.2);
   const seed = (p: number) => {
     if (bgMask[p]) return;
-    if (LocalDbuf[p] <= effectiveThresh && !isSkin(p)) {
+    if (LocalDbuf[p] <= effectiveThresh && !skinMask[p]) {
       bgMask[p] = 1;
       queue[qTail++] = p;
     }
@@ -553,9 +631,27 @@ function isolateSubjectClean(srcCanvas: any) {
   for (let y = 1; y < h; y++) {
     const pL = y * w;
     const pR = y * w + (w - 1);
-    if (Math.hypot(Abuf[pL] - bgA, Bbuf[pL] - bgB) <= 3.8 || y < h * 0.72) seed(pL);
-    if (Math.hypot(Abuf[pR] - bgA, Bbuf[pR] - bgB) <= 3.8 || y < h * 0.72) seed(pR);
+    if (Math.hypot(Abuf[pL] - bgA, Bbuf[pL] - bgB) <= 3.8 || y < sideSeedMaxY) seed(pL);
+    if (Math.hypot(Abuf[pR] - bgA, Bbuf[pR] - bgB) <= 3.8 || y < sideSeedMaxY) seed(pR);
   }
+
+  const visit = (n: number, py: number, pL: number, pA: number, pB: number) => {
+    if (bgMask[n] || skinMask[n]) return;
+    const d = LocalDbuf[n];
+    if (d > effThresh105) return;
+    if (Dbuf[n] > effThresh155) return;
+    if (py > lowerChromaY && Math.hypot(Abuf[n] - bgA, Bbuf[n] - bgB) > lowerChromaLimit) {
+      return;
+    }
+    const sdL = Lbuf[n] - pL;
+    const sda = Abuf[n] - pA;
+    const sdb = Bbuf[n] - pB;
+    const step = Math.sqrt(sdL * sdL + chromaWeight * (sda * sda + sdb * sdb));
+    if (d <= effThresh068 || step <= stepThresh) {
+      bgMask[n] = 1;
+      queue[qTail++] = n;
+    }
+  };
 
   while (qHead < qTail) {
     const p = queue[qHead++];
@@ -563,25 +659,10 @@ function isolateSubjectClean(srcCanvas: any) {
     const y = (p - x) / w;
     const pL = Lbuf[p], pA = Abuf[p], pB = Bbuf[p];
 
-    const visit = (n: number) => {
-      if (bgMask[n] || isSkin(n)) return;
-      const d = LocalDbuf[n];
-      if (d > effectiveThresh * 1.05) return;
-      if (Dbuf[n] > effectiveThresh * 1.55) return;
-      if (y > h * 0.65 && Math.hypot(Abuf[n] - bgA, Bbuf[n] - bgB) > Math.max(4.6, mad * 5.0 + 3.2)) {
-        return;
-      }
-      const step = distLab(Lbuf[n], Abuf[n], Bbuf[n], pL, pA, pB);
-      if (d <= effectiveThresh * 0.68 || step <= stepThresh) {
-        bgMask[n] = 1;
-        queue[qTail++] = n;
-      }
-    };
-
-    if (x > 0) visit(p - 1);
-    if (x < w - 1) visit(p + 1);
-    if (y > 0) visit(p - w);
-    if (y < h - 1) visit(p + w);
+    if (x > 0) visit(p - 1, y, pL, pA, pB);
+    if (x < w - 1) visit(p + 1, y, pL, pA, pB);
+    if (y > 0) visit(p - w, y, pL, pA, pB);
+    if (y < h - 1) visit(p + w, y, pL, pA, pB);
   }
 
   // 4. Connected-component speck removal on foreground mask
@@ -634,14 +715,13 @@ function isolateSubjectClean(srcCanvas: any) {
       for (let x = 1; x < w - 1; x++) {
         const p = y * w + x;
         if (prev[p]) continue;
-        let bgN = 0;
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            if (dx === 0 && dy === 0) continue;
-            if (prev[(y + dy) * w + (x + dx)]) bgN++;
-          }
-        }
-        if ((bgN >= 5 && LocalDbuf[p] <= effectiveThresh * 1.45) || bgN >= 6) {
+        const up = p - w;
+        const dn = p + w;
+        const bgN =
+          prev[up - 1] + prev[up] + prev[up + 1] +
+          prev[p - 1] + prev[p + 1] +
+          prev[dn - 1] + prev[dn] + prev[dn + 1];
+        if ((bgN >= 5 && LocalDbuf[p] <= effThresh145) || bgN >= 6) {
           refinedBg[p] = 1;
         }
       }
@@ -713,18 +793,15 @@ function isolateSubjectClean(srcCanvas: any) {
     for (let x = 1; x < w - 1; x++) {
       const p = y * w + x;
       if (rim[p] === 0 || rim[p] === 3) continue;
-      let sum = 0;
-      let wt = 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const kv = (dx === 0 ? 2 : 1) * (dy === 0 ? 2 : 1);
-          sum += alpha[(y + dy) * w + (x + dx)] * kv;
-          wt += kv;
-        }
-      }
-      const blurred = sum / wt;
+      const up = p - w;
+      const dn = p + w;
+      const sum =
+        alpha[up - 1] + 2 * alpha[up] + alpha[up + 1] +
+        2 * alpha[p - 1] + 4 * alpha[p] + 2 * alpha[p + 1] +
+        alpha[dn - 1] + 2 * alpha[dn] + alpha[dn + 1];
+      const blurred = sum / 16;
       const d = LocalDbuf[p];
-      const colorFactor = Math.max(0, Math.min(1, (d - effectiveThresh * 0.50) / (effectiveThresh * 1.15)));
+      const colorFactor = Math.max(0, Math.min(1, (d - effThresh050) / effThresh115));
       if (rim[p] === 1) {
         smoothAlpha[p] = Math.min(blurred, 0.18 + 0.82 * colorFactor);
       } else {
@@ -782,21 +859,28 @@ const TEMPLATE_CONFIG: Record<CardTemplateId, { front: string; back: string }> =
   },
 };
 
-// In-memory cache for static card template images to eliminate disk I/O on every render
-const frontTemplateCache = new Map<CardTemplateId, any>();
-const backTemplateCache = new Map<CardTemplateId, any>();
+const templateImageCache = new Map<string, Promise<any>>();
+const localImageCache = new Map<string, Promise<any>>();
+const inFlightServerImages = new Map<string, Promise<any>>();
+
+function loadTemplateImageCached(templatePath: string): Promise<any> {
+  let p = templateImageCache.get(templatePath);
+  if (!p) {
+    p = loadImage(templatePath).catch((err) => {
+      templateImageCache.delete(templatePath);
+      throw err;
+    });
+    templateImageCache.set(templatePath, p);
+  }
+  return p;
+}
 
 async function getFrontTemplateImage(templateId: CardTemplateId = "template1"): Promise<any> {
   const effectiveId: CardTemplateId = TEMPLATE_CONFIG[templateId] ? templateId : "template1";
-  if (frontTemplateCache.has(effectiveId)) {
-    return frontTemplateCache.get(effectiveId);
-  }
   const cfg = TEMPLATE_CONFIG[effectiveId];
-  const templatePath = path.join(process.cwd(), "public", "assets", cfg.front);
+  const templatePath = resolvePublicAssetPath("assets", cfg.front);
   if (fs.existsSync(templatePath)) {
-    const img = await loadImage(templatePath);
-    frontTemplateCache.set(effectiveId, img);
-    return img;
+    return loadTemplateImageCached(templatePath);
   }
   if (effectiveId !== "template1") {
     return getFrontTemplateImage("template1");
@@ -806,15 +890,10 @@ async function getFrontTemplateImage(templateId: CardTemplateId = "template1"): 
 
 async function getBackTemplateImage(templateId: CardTemplateId = "template1"): Promise<any> {
   const effectiveId: CardTemplateId = TEMPLATE_CONFIG[templateId] ? templateId : "template1";
-  if (backTemplateCache.has(effectiveId)) {
-    return backTemplateCache.get(effectiveId);
-  }
   const cfg = TEMPLATE_CONFIG[effectiveId];
-  const templatePath = path.join(process.cwd(), "public", "assets", cfg.back);
+  const templatePath = resolvePublicAssetPath("assets", cfg.back);
   if (fs.existsSync(templatePath)) {
-    const img = await loadImage(templatePath);
-    backTemplateCache.set(effectiveId, img);
-    return img;
+    return loadTemplateImageCached(templatePath);
   }
   if (effectiveId !== "template1") {
     return getBackTemplateImage("template1");
@@ -830,24 +909,48 @@ export function prewarmTemplates() {
     getBackTemplateImage(id).catch(() => { });
   }
 }
-prewarmTemplates();
+
+async function loadLocalImageCached(localPath: string): Promise<any> {
+  let p = localImageCache.get(localPath);
+  if (!p) {
+    p = loadImage(localPath).catch((err) => {
+      localImageCache.delete(localPath);
+      throw err;
+    });
+    if (localImageCache.size >= 64) {
+      const oldest = localImageCache.keys().next().value;
+      if (oldest !== undefined) localImageCache.delete(oldest);
+    }
+    localImageCache.set(localPath, p);
+  }
+  return p;
+}
 
 async function loadServerImage(src: string): Promise<any> {
   if (!src) return null;
   try {
     if (src.startsWith("data:")) {
-      const parts = src.split(",");
-      if (parts.length > 1) {
-        const buf = Buffer.from(parts[1], "base64");
-        return await loadImage(buf);
+      let inFlight = inFlightServerImages.get(src);
+      if (!inFlight) {
+        inFlight = (async () => {
+          const parts = src.split(",");
+          if (parts.length <= 1) return null;
+          const buf = Buffer.from(parts[1], "base64");
+          return await loadImage(buf);
+        })().finally(() => {
+          inFlightServerImages.delete(src);
+        });
+        inFlightServerImages.set(src, inFlight);
       }
+      return await inFlight;
     } else if (src.startsWith("/")) {
-      const localPath = path.join(process.cwd(), "public", src.slice(1));
+      const localPath = resolvePublicAssetPath(src.slice(1));
       if (fs.existsSync(localPath)) {
-        return await loadImage(localPath);
+        return await loadLocalImageCached(localPath);
       }
-    } else if (fs.existsSync(src)) {
-      return await loadImage(src);
+    } else if (src) {
+      if (!fs.existsSync(src)) return null;
+      return await loadLocalImageCached(src);
     }
   } catch (err) {
     console.warn(`Failed to load server image asset: ${src.slice(0, 40)}`, err);
@@ -939,14 +1042,21 @@ export async function renderFrontCardCanvas(
         let srcW = photoDrawable.width;
         let srcH = photoDrawable.height;
         if (templateId === "template6") {
-          const probe = createCanvas(photoDrawable.width, photoDrawable.height);
-          const probeCtx = probe.getContext("2d");
-          probeCtx.drawImage(photoDrawable, 0, 0);
-          const pd = probeCtx.getImageData(0, 0, probe.width, probe.height).data;
-          let minX = probe.width, minY = probe.height, maxX = -1, maxY = -1;
-          for (let py = 0; py < probe.height; py++) {
-            for (let px = 0; px < probe.width; px++) {
-              if (pd[(py * probe.width + px) * 4 + 3] > 30) {
+          let probeW = photoDrawable.width;
+          let probeH = photoDrawable.height;
+          let pd: Uint8ClampedArray;
+          if (typeof photoDrawable.getContext === "function") {
+            pd = photoDrawable.getContext("2d").getImageData(0, 0, probeW, probeH).data;
+          } else {
+            const probe = createCanvas(probeW, probeH);
+            const probeCtx = probe.getContext("2d");
+            probeCtx.drawImage(photoDrawable, 0, 0);
+            pd = probeCtx.getImageData(0, 0, probeW, probeH).data;
+          }
+          let minX = probeW, minY = probeH, maxX = -1, maxY = -1;
+          for (let py = 0; py < probeH; py++) {
+            for (let px = 0; px < probeW; px++) {
+              if (pd[(py * probeW + px) * 4 + 3] > 30) {
                 if (px < minX) minX = px;
                 if (px > maxX) maxX = px;
                 if (py < minY) minY = py;
@@ -1341,7 +1451,7 @@ export async function renderFrontCardBuffer(
   templateId: CardTemplateId = "template1"
 ): Promise<Buffer> {
   const canvas = await renderFrontCardCanvas(data, photoStyle, templateId);
-  return canvas.toBuffer("image/png");
+  return canvas.encode("png");
 }
 
 export async function renderBackCardCanvas(
@@ -1506,7 +1616,7 @@ export async function renderBackCardBuffer(
   templateId: CardTemplateId = "template1"
 ): Promise<Buffer> {
   const canvas = await renderBackCardCanvas(data, templateId);
-  return canvas.toBuffer("image/png");
+  return canvas.encode("png");
 }
 
 // Generate single horizontal combined card (Front Left, Back Right, 15px gap, Zero paper background)
@@ -1537,6 +1647,6 @@ export async function renderCombinedCardBuffer(
     ? convertServerImageToGrayscale(combinedCanvas)
     : combinedCanvas;
 
-  return outputCanvas.toBuffer("image/png");
+  return outputCanvas.encode("png");
 }
 

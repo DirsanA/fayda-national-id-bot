@@ -47,8 +47,6 @@ export async function POST(req: NextRequest) {
         signal: controller.signal,
       });
 
-      clearTimeout(timeoutId);
-
       const data = await res.json().catch(() => null);
 
       if (!res.ok) {
@@ -71,6 +69,8 @@ export async function POST(req: NextRequest) {
         );
       }
       throw fetchErr;
+    } finally {
+      clearTimeout(timeoutId);
     }
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Internal server error";

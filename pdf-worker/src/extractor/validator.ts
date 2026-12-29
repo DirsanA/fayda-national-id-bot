@@ -6,11 +6,11 @@ import type {
   PageExtraction,
   PersonalInformation,
   QualityReport,
-} from "./types";
+} from "@/lib/pdf-extractor/types";
 import {
   ADDRESS_FIELD_DEFINITIONS,
   PERSONAL_FIELD_DEFINITIONS,
-} from "./types";
+} from "@/lib/pdf-extractor/types";
 import type { ExtractableFieldKey } from "./field-extractor";
 
 /**

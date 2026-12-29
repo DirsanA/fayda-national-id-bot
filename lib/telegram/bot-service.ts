@@ -1,14 +1,41 @@
 import { setDefaultResultOrder } from "node:dns";
-import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { mapFaydaJsonResponseToIdData } from "@/lib/fayda-mapper";
-import { convertGregorianToEthiopian } from "@/lib/pdf/extract";
+import { convertGregorianToEthiopian } from "@/lib/date-utils";
+import type { BotPhotoStyle, CardTemplateId } from "@/lib/telegram/card-renderer";
 import {
-  renderFrontCardBuffer,
-  renderBackCardBuffer,
-  renderCombinedCardBuffer,
-  BotPhotoStyle,
-  CardTemplateId,
-} from "@/lib/telegram/card-renderer";
+  getBotToken,
+  TELEGRAM_API_BASE,
+  MAIN_MENU_KEYBOARD,
+  fetchWithRetry,
+  createTelegramLoadingSession,
+  updateActiveTelegramLoading,
+  replaceOrDeleteTelegramLoadingMessage,
+  sendTelegramMessage,
+  sendTelegramPlainMessage,
+  editTelegramMessage,
+  sendTelegramPhoto,
+  sendTelegramPhotoFileId,
+  sendTelegramDocument,
+  sendTelegramAction,
+} from "@/lib/telegram/telegram-api";
+import {
+  detachActiveTelegramLoading,
+  getActiveTelegramLoadingMessageId,
+  hasActiveTelegramLoading,
+  runWithTelegramLoading,
+  TELEGRAM_GENERIC_ERROR_MESSAGE,
+} from "@/lib/telegram/loading";
+
+export {
+  MAIN_MENU_KEYBOARD,
+  sendTelegramMessage,
+  sendTelegramPlainMessage,
+  editTelegramMessage,
+  sendTelegramPhoto,
+  sendTelegramPhotoFileId,
+  sendTelegramDocument,
+  sendTelegramAction,
+};
 import {
   getSession,
   hydrateSession,
@@ -17,7 +44,6 @@ import {
   checkRateLimit,
   acquireUserLock,
   releaseUserLock,
-  setPendingDemoMedia,
   getPendingDemoMedia,
 } from "@/lib/telegram/session-store";
 import {
@@ -32,25 +58,33 @@ import { getPdfEntitlementSummary } from "@/lib/models/pdf-credits";
 import type { EthiopianIdData } from "@/types/id-card";
 import { claimPdfProcessing, finalizePdfEntitlement, reservePdfEntitlement } from "@/lib/models/pdf-credits";
 import {
-  downloadTelegramDocumentToBuffer,
-  extractPdfDocument,
-  formatTelegramReport,
-  splitReportForTelegram,
-  mapExtractionToDemoCard,
+  cancelPdfJob,
+  createPdfJob,
+  failQueuedPdfJob,
+  getPdfJob,
+  listActivePdfJobsForUser,
+  markPdfJobAccepted,
+  markPdfJobDispatching,
+} from "@/lib/models/pdf-job";
+import { dispatchPdfJobToWorker, isPdfWorkerEnabled } from "@/lib/pdf-worker/client";
+import type { PdfWorkerJobOptions } from "@/lib/pdf-worker/protocol";
+import { downloadTelegramDocumentToBuffer } from "@/lib/pdf-worker/download";
+import { loadTelegramSession } from "@/lib/models/telegram-session";
+import {
   stripDemoCardBuffers,
   getConflictingDemoFields,
   applyDemoCardCorrection,
   EDITABLE_DEMO_FIELDS,
-  renderDemoCardPreviewBuffer,
-  mapDemoCardToEthiopianIdData,
   type DemoCardData,
   type DemoCardFieldKey,
-} from "@/lib/pdf-extractor";
+} from "@/lib/pdf-extractor/demo-card-data";
+import { mapDemoCardToEthiopianIdData } from "@/lib/pdf-extractor/template-mapper";
 import {
   PHOTO_STYLE_PREVIEW_IDS,
   loadTemplatePreviewAssets,
   loadPhotoStylePreviewAssets,
   readTemplatePreviewCache,
+  readTemplatePreviewCacheCached,
   saveTemplatePreviewEntries,
   acquireTemplatePreviewCacheLock,
   releaseTemplatePreviewCacheLock,
@@ -59,20 +93,11 @@ import {
   type TemplatePreviewEntry,
 } from "@/lib/telegram/template-preview-cache";
 
-const TELEGRAM_API_BASE = "https://api.telegram.org";
 const FAYDA_BASE_URL = "https://otp.affiliate.pro.et/api/v1";
 
 // Prefer IPv4 on Windows because some local networks resolve Fayda to an unreachable IPv6 route.
 if (process.platform === "win32") {
   setDefaultResultOrder("ipv4first");
-}
-
-function getBotToken(): string {
-  const token = process.env.TELEGRAM_BOT_TOKEN || "";
-  if (!token) {
-    throw new Error("TELEGRAM_BOT_TOKEN is not configured in .env");
-  }
-  return token;
 }
 
 function getDefaultFaydaApiKey(): string {
@@ -194,16 +219,24 @@ const EMPTY_PDF_BALANCE: PdfBalanceSummary = {
   pdfSuccessfulExtractions: 0,
 };
 
+async function withTimeoutFallback<T>(promise: Promise<T>, fallback: T, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function getPdfBalanceForReply(userId: number): Promise<PdfBalanceSummary> {
   try {
-    // Do not block the normal verification balance if the optional PDF-credit
-    // lookup is slow or MongoDB is temporarily unavailable.
-    return await Promise.race([
-      getPdfEntitlementSummary(userId),
-      new Promise<PdfBalanceSummary>((resolve) =>
-        setTimeout(() => resolve(EMPTY_PDF_BALANCE), 5000)
-      ),
-    ]);
+    return await withTimeoutFallback(getPdfEntitlementSummary(userId), EMPTY_PDF_BALANCE, 5000);
   } catch (error) {
     console.error(`[Balance] PDF entitlement lookup failed for user ${userId}:`, error);
     return EMPTY_PDF_BALANCE;
@@ -212,124 +245,70 @@ async function getPdfBalanceForReply(userId: number): Promise<PdfBalanceSummary>
 
 async function getCustomerForBalance(userId: number) {
   try {
-    return await Promise.race([
-      findCustomerByTelegramId(userId),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-    ]);
+    return await withTimeoutFallback(findCustomerByTelegramId(userId), null, 5000);
   } catch (error) {
     console.error(`[Balance] Customer lookup failed for user ${userId}:`, error);
     return null;
   }
 }
 
-export const MAIN_MENU_KEYBOARD = {
-  keyboard: [
-    [{ text: "🪪 Print ID Card" }, { text: "💰 Balance" }],
-    [{ text: "Upload the document" }, { text: "🎨 Dark / Color" }],
-    [{ text: "🎨 Card Template" }, { text: "💳 Recharge (Upload Receipt)" }],
-    [{ text: "❓ Help" }, { text: "❌ Cancel" }],
-  ],
-  resize_keyboard: true,
-  persistent: true,
-};
+async function cancelUserPdfJobs(
+  userId: number,
+  chatId: number,
+  knownJobId?: string
+): Promise<number> {
+  let cancelledCount = 0;
+  try {
+    const activeJobs = await listActivePdfJobsForUser(userId, chatId);
+    const jobIds = Array.from(new Set([
+      ...activeJobs.map((job) => job._id),
+      ...(knownJobId ? [knownJobId] : []),
+    ]));
 
-// Resilient fetch helper with timeout and retries for unreliable Telegram/ISP network connections
-async function fetchWithRetry(url: string, options: RequestInit, maxRetries = 3, timeoutMs = 25000): Promise<Response> {
-  const startedAt = performance.now();
-  const apiMethod = url.slice(url.lastIndexOf("/") + 1).split("?")[0];
-  let lastError: any = null;
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const res = await fetch(url, {
-        ...options,
-        signal: controller.signal,
+    const results = await Promise.all(jobIds.map(async (jobId) => {
+      const cancelled = await cancelPdfJob(jobId);
+      if (!cancelled) return false;
+      await finalizePdfEntitlement(cancelled.requestId, false, "Cancelled by user").catch((creditErr) => {
+        console.error(
+          `[PDF Credit] Failed to release cancelled job reservation ${cancelled.requestId}:`,
+          creditErr
+        );
       });
-      clearTimeout(timer);
-      console.info(JSON.stringify({
-        metric: "telegram_api_delivery_ms",
-        method: apiMethod,
-        duration_ms: Math.round(performance.now() - startedAt),
-        attempt,
-        http_ok: res.ok,
-      }));
-      return res;
-    } catch (err: any) {
-      clearTimeout(timer);
-      lastError = err;
-      const isTimeout = err?.name === "AbortError" || err?.code === "UND_ERR_CONNECT_TIMEOUT";
-      console.warn(`[Network] Attempt ${attempt}/${maxRetries} failed (${isTimeout ? "Timeout" : err?.message}). Retrying...`);
-      if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      if (typeof cancelled.loadingMessageId === "number") {
+        await replaceOrDeleteTelegramLoadingMessage(cancelled.chatId, cancelled.loadingMessageId).catch(() => undefined);
       }
-    }
+      return true;
+    }));
+    cancelledCount = results.filter(Boolean).length;
+  } catch (error) {
+    console.error(`[PDF Extractor] Failed to cancel active PDF jobs for user ${userId}:`, error);
   }
-  throw lastError;
+  return cancelledCount;
 }
 
-// Low-level Telegram API helper: sendMessage
-export async function sendTelegramMessage(
+async function isSessionStillProcessingPdf(
+  userId: number,
   chatId: number,
-  text: string,
-  extra: Record<string, any> = {}
-) {
-  try {
-    const token = getBotToken();
-    const res = await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        parse_mode: "Markdown",
-        ...extra,
-      }),
-    });
-    const result = await res.json().catch(() => null);
-    if (!res.ok) {
-      console.error(`[Telegram sendMessage rejected] chat=${chatId} status=${res.status}:`, result);
-
-      // Markdown parsing errors should never hide an otherwise valid reply.
-      // Retry once without parse_mode so extracted names and Amharic text are delivered.
-      const { parse_mode: _ignoredParseMode, ...plainExtra } = extra;
-      const fallback = await sendTelegramPlainMessage(chatId, text, plainExtra);
-      if (fallback?.ok) return fallback;
-      console.error(`[Telegram plain-text fallback failed] chat=${chatId}:`, fallback);
-    }
-    return result;
-  } catch (err) {
-    console.error(`[Telegram sendMessage failed to chat ${chatId}]:`, err);
-    return null;
+  attemptId: string
+): Promise<boolean> {
+  const local = getSession(userId, chatId);
+  if (local.state !== "PROCESSING_PDF" || local.chatId !== chatId || local.pdfAttemptId !== attemptId) {
+    return false;
   }
+  try {
+    const remote = await loadTelegramSession(userId);
+    if (remote && (remote.state !== "PROCESSING_PDF" || remote.chatId !== chatId)) return false;
+  } catch {
+    // Keep local session state if remote session lookup temporarily fails.
+  }
+  return true;
 }
 
-// Low-level Telegram API helper: plain-text message (safe for arbitrary extracted values/Amharic)
-async function sendTelegramPlainMessage(
-  chatId: number,
-  text: string,
-  extra: Record<string, any> = {}
-) {
-  try {
-    const token = getBotToken();
-    const res = await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        ...extra,
-      }),
-    });
-    const result = await res.json().catch(() => null);
-    if (!res.ok) {
-      console.error(`[Telegram plain sendMessage rejected] chat=${chatId} status=${res.status}:`, result);
-    }
-    return result;
-  } catch (err) {
-    console.error(`[Telegram sendTelegramPlainMessage failed to chat ${chatId}]:`, err);
-    return null;
+function clearPdfAttemptSession(userId: number, chatId: number, attemptId: string) {
+  const session = getSession(userId, chatId);
+  if (session.pdfAttemptId === attemptId) {
+    releaseUserLock(userId);
+    clearSessionData(userId);
   }
 }
 
@@ -373,26 +352,43 @@ async function handlePdfExtractionUpload(
     return;
   }
 
+  // All heavy PDF extraction and card rendering run exclusively on the Render
+  // worker. Vercel never falls back to local pdf.js or Tesseract extraction.
+  if (!isPdfWorkerEnabled()) {
+    await sendTelegramPlainMessage(
+      chatId,
+      "⚠️ The PDF processing service is currently unavailable. Please try again later.\n\nYour PDF balance was not charged.",
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+    clearSessionData(userId);
+    return;
+  }
+
   if (!acquireUserLock(userId)) {
     return;
   }
 
   const telegramUpdateId = String(updateId ?? `${message.message_id ?? Date.now()}-${doc.file_unique_id || doc.file_id}`);
   const requestId = `telegram-pdf:${userId}:${telegramUpdateId}`;
+  const pdfAttemptId = `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
   const pdfStartedAt = performance.now();
   let reservationHeld = false;
-  let deliveryConfirmed = false;
+  let workerDispatchFailed = false;
+  let workerDispatched = false;
+  let pdfJobId: string | null = null;
 
-  updateSession(userId, { state: "PROCESSING_PDF", chatId });
-  await sendTelegramAction(chatId, "typing");
-  await sendTelegramPlainMessage(
+  updateSession(userId, { state: "PROCESSING_PDF", chatId, pdfAttemptId, activePdfJobId: undefined });
+  await updateActiveTelegramLoading(
     chatId,
-    "⏳ Analyzing your PDF document... Text extraction and OCR fallback (if scanned) may take a few seconds."
+    "⏳ Analyzing your PDF document... Text extraction and OCR fallback (if scanned) may take a few seconds.",
+    { action: "typing" }
   );
 
-  const actionTimer = setInterval(() => {
-    sendTelegramAction(chatId, "typing").catch(() => {});
-  }, 4500);
+  const actionTimer = hasActiveTelegramLoading()
+    ? null
+    : setInterval(() => {
+        sendTelegramAction(chatId, "typing").catch(() => {});
+      }, 4500);
 
   try {
     const reservation = await reservePdfEntitlement({
@@ -403,73 +399,135 @@ async function handlePdfExtractionUpload(
     });
     if (reservation.status !== "reserved") {
       await sendTelegramPlainMessage(chatId, "This PDF request was already completed. Upload a new PDF to start another generation.", { reply_markup: MAIN_MENU_KEYBOARD });
-      clearSessionData(userId);
+      clearPdfAttemptSession(userId, chatId, pdfAttemptId);
       return;
     }
     reservationHeld = true;
-    if (!(await claimPdfProcessing(requestId))) return;
-
-    const token = getBotToken();
-    const pdfBuffer = await downloadTelegramDocumentToBuffer(
-      doc.file_id,
-      token,
-      userId,
-      MAX_PDF_BYTES
-    );
-
-    const result = await extractPdfDocument(pdfBuffer, {
-      fileName,
-      maxBytes: MAX_PDF_BYTES,
-      // Keep worst-case OCR work inside Vercel Hobby's 300-second function
-      // window. Digital PDFs still process all pages up to this limit; OCR is
-      // reserved for the first four scanned pages.
-      maxPages: 12,
-      maxOcrPages: 4,
-      enableOcr: true,
-      enableMediaExtraction: true,
-    });
-
-    if (!result.success) {
-      await finalizePdfEntitlement(requestId, false, result.error?.message || "PDF extraction failed");
+    if (!(await claimPdfProcessing(requestId))) {
+      await finalizePdfEntitlement(requestId, false, "PDF processing claim already completed");
       reservationHeld = false;
-      await sendTelegramPlainMessage(chatId, "Could not generate the card from this PDF. Your PDF entitlement was restored. Please try again.", { reply_markup: MAIN_MENU_KEYBOARD });
-      clearSessionData(userId);
+      clearPdfAttemptSession(userId, chatId, pdfAttemptId);
       return;
     }
 
-    const demoData = mapExtractionToDemoCard(result);
-    setPendingDemoMedia(userId, {
-      photoBuffer: demoData.photoBuffer,
-    });
-    const delivered = await renderAndSendTemplateCardFromPdf(userId, chatId, demoData);
-    deliveryConfirmed = delivered;
-    await finalizePdfEntitlement(requestId, delivered, delivered ? undefined : "Card rendering or Telegram delivery failed");
-    reservationHeld = false;
-    clearSessionData(userId);
+    const customerRecord = await findCustomerByTelegramId(userId).catch(() => null);
+    const workerOptions: PdfWorkerJobOptions = {
+      templateId: (customerRecord?.cardTemplate || getSession(userId, chatId).cardTemplate || "template1") as PdfWorkerJobOptions["templateId"],
+      photoStyle: (customerRecord?.photoStyle || getSession(userId, chatId).photoStyle || "color") as PdfWorkerJobOptions["photoStyle"],
+    };
+    const token = getBotToken();
+    const pdfBuffer = await downloadTelegramDocumentToBuffer(doc.file_id, token, userId, MAX_PDF_BYTES);
+
+    try {
+      if (!(await isSessionStillProcessingPdf(userId, chatId, pdfAttemptId))) {
+        await finalizePdfEntitlement(requestId, false, "Cancelled before worker dispatch").catch(() => undefined);
+        reservationHeld = false;
+        clearPdfAttemptSession(userId, chatId, pdfAttemptId);
+        return;
+      }
+
+      const job = await createPdfJob({
+        requestId,
+        telegramUserId: userId,
+        chatId,
+        telegramUpdateId,
+        telegramFileId: String(doc.file_unique_id || doc.file_id || "unknown"),
+        loadingMessageId: getActiveTelegramLoadingMessageId() ?? undefined,
+        options: workerOptions,
+      });
+      pdfJobId = job._id;
+
+      if (!(await isSessionStillProcessingPdf(userId, chatId, pdfAttemptId))) {
+        await failQueuedPdfJob(job._id, "Cancelled before worker dispatch").catch(() => undefined);
+        await finalizePdfEntitlement(requestId, false, "Cancelled before worker dispatch").catch(() => undefined);
+        reservationHeld = false;
+        clearPdfAttemptSession(userId, chatId, pdfAttemptId);
+        return;
+      }
+      updateSession(userId, { state: "PROCESSING_PDF", chatId, pdfAttemptId, activePdfJobId: job._id });
+
+      const dispatching = await markPdfJobDispatching(job._id);
+      if (!dispatching) {
+        await finalizePdfEntitlement(requestId, false, "Cancelled before worker dispatch").catch(() => undefined);
+        reservationHeld = false;
+        clearPdfAttemptSession(userId, chatId, pdfAttemptId);
+        return;
+      }
+
+      workerDispatchFailed = true;
+      await dispatchPdfJobToWorker({ jobId: job._id, pdfBuffer, options: workerOptions });
+      workerDispatched = true;
+      workerDispatchFailed = false;
+      reservationHeld = false;
+      // Keep the loading message visible until the Render worker callback delivers the card or reports failure.
+      detachActiveTelegramLoading();
+      const accepted = await markPdfJobAccepted(job._id);
+      if (!accepted) {
+        console.info(JSON.stringify({ metric: "telegram_pdf_job_cancelled_during_dispatch", job_id: job._id }));
+        return;
+      }
+      console.info(JSON.stringify({ metric: "telegram_pdf_worker_dispatched", job_id: job._id }));
+      return;
+    } catch (dispatchError) {
+      if (!workerDispatched && pdfJobId) {
+        const jobDoc = await getPdfJob(pdfJobId).catch(() => null);
+        if (jobDoc?.status === "cancelled") {
+          console.info(JSON.stringify({ metric: "telegram_pdf_job_cancelled_during_dispatch", job_id: pdfJobId }));
+          return;
+        }
+        await failQueuedPdfJob(
+          pdfJobId,
+          dispatchError instanceof Error ? dispatchError.message : "Worker dispatch failed"
+        ).catch(() => undefined);
+      }
+      throw dispatchError;
+    } finally {
+      pdfBuffer.fill(0);
+    }
   } catch (err) {
     console.error(`[PDF Extractor] Error for user ${userId}:`, err);
+    if (workerDispatched) {
+      return;
+    }
+    if (pdfJobId) {
+      const jobDoc = await getPdfJob(pdfJobId).catch(() => null);
+      if (jobDoc?.status === "cancelled") {
+        return;
+      }
+    }
     if (reservationHeld) {
-      await finalizePdfEntitlement(requestId, deliveryConfirmed, err instanceof Error ? err.message : "PDF generation failed").catch((finalizeErr) => {
+      await finalizePdfEntitlement(requestId, false, err instanceof Error ? err.message : "PDF dispatch failed").catch((finalizeErr) => {
         console.error(`[PDF Credit] Failed to release reservation ${requestId}:`, finalizeErr);
       });
+      reservationHeld = false;
     }
-    const msg = err instanceof Error ? err.message : "An unexpected error occurred while analyzing the PDF.";
+    const msg = err instanceof Error ? err.message : "An unexpected error occurred while dispatching the PDF.";
     if (/PDF entitlement required|PDF points remain/i.test(msg)) {
       await sendTelegramMessage(chatId, buildInsufficientPdfBalanceMessage(userId), {
         reply_markup: MAIN_MENU_KEYBOARD,
       });
-      clearSessionData(userId);
+      clearPdfAttemptSession(userId, chatId, pdfAttemptId);
       return;
     }
-    await sendTelegramPlainMessage(
-      chatId,
-      `📄 PDF ANALYSIS FAILED\n\n━━━━━━━━━━━━━━━━━━\n\nReason: ${msg}\n\nPlease try again or tap ❌ Cancel to return to the menu.\n\n━━━━━━━━━━━━━━━━━━\nNo ID has been generated.`,
-      { reply_markup: MAIN_MENU_KEYBOARD }
-    );
-    clearSessionData(userId);
+    if (workerDispatchFailed) {
+      await sendTelegramPlainMessage(
+        chatId,
+        "⚠️ The PDF processing service is currently busy or unavailable. Please try again in a moment.\n\nYour PDF balance was not charged. No card has been generated.",
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
+    } else {
+      await sendTelegramPlainMessage(
+        chatId,
+        `📄 PDF UPLOAD FAILED\n\n━━━━━━━━━━━━━━━━━━\n\nReason: ${msg}\n\nPlease try again with a valid PDF document, or tap ❌ Cancel to return to the menu.\n\n━━━━━━━━━━━━━━━━━━\nYour PDF balance was not charged. No card has been generated.`,
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
+    }
+    clearPdfAttemptSession(userId, chatId, pdfAttemptId);
   } finally {
-    clearInterval(actionTimer);
-    releaseUserLock(userId);
+    if (actionTimer) clearInterval(actionTimer);
+    if (getSession(userId, chatId).pdfAttemptId === pdfAttemptId) {
+      releaseUserLock(userId);
+    }
     console.info(JSON.stringify({
       metric: "telegram_pdf_processing_ms",
       duration_ms: Math.round(performance.now() - pdfStartedAt),
@@ -515,6 +573,7 @@ async function renderAndSendDemoCard(
     const customer = await findCustomerByTelegramId(userId).catch(() => null);
     const session = getSession(userId, chatId);
     const selectedPhotoStyle: BotPhotoStyle = customer?.photoStyle || session.photoStyle || "color";
+    const { renderDemoCardPreviewBuffer } = await import("@/lib/pdf-extractor/demo-card-renderer");
     const previewBuffer = await renderDemoCardPreviewBuffer(fullData, selectedPhotoStyle);
     const caption =
       "📄 SAMPLE / DEMO Card Preview\n" +
@@ -578,6 +637,7 @@ async function renderAndSendTemplateCardFromPdf(
     if (!idData.dateOfExpiryEth) idData.dateOfExpiryEth = convertGregorianToEthiopian(expiryDate).formatted;
     if (!idData.dateOfExpiryGreg) idData.dateOfExpiryGreg = fmtGreg(expiryDate);
 
+    const { renderCombinedCardBuffer } = await import("@/lib/telegram/card-renderer");
     const combinedBuf = await renderCombinedCardBuffer(idData, selectedPhotoStyle, selectedTemplate);
 
     const safeFin = (idData.finNumber || "card").replace(/\s+/g, "");
@@ -644,7 +704,7 @@ async function sendTemplatePreviewSelection(
 
   let cache: Awaited<ReturnType<typeof readTemplatePreviewCache>> = null;
   try {
-    cache = await readTemplatePreviewCache();
+    cache = await readTemplatePreviewCacheCached();
   } catch (error) {
     // Preview caching is an optimization. A database outage should not stop
     // users from receiving the existing local assets.
@@ -787,17 +847,20 @@ async function renderAndDeliverVerifiedCard(
   const selectedTemplate: CardTemplateId = session.cardTemplate || "template1";
   const selectedPhotoStyle: BotPhotoStyle = session.photoStyle || "color";
   let actionType: "typing" | "upload_document" = "upload_document";
-  const actionTimer = setInterval(() => {
-    sendTelegramAction(chatId, actionType).catch(() => {});
-  }, 4500);
+  const actionTimer = hasActiveTelegramLoading()
+    ? null
+    : setInterval(() => {
+        sendTelegramAction(chatId, actionType).catch(() => {});
+      }, 4500);
 
   try {
-    await sendTelegramAction(chatId, actionType);
-    await sendTelegramMessage(
+    await updateActiveTelegramLoading(
       chatId,
-      `✅ Template ${selectedTemplate.replace("template", "")} and ${selectedPhotoStyle === "bw" ? "Dark" : "Color"} selected. Generating your card...`
+      `✅ Template ${selectedTemplate.replace("template", "")} and ${selectedPhotoStyle === "bw" ? "Dark" : "Color"} selected. Generating your card...`,
+      { action: actionType, parseMode: "Markdown" }
     );
 
+    const { renderCombinedCardBuffer } = await import("@/lib/telegram/card-renderer");
     const combinedBuf = await renderCombinedCardBuffer(idData, selectedPhotoStyle, selectedTemplate);
     const docRes = await sendTelegramDocument(
       chatId,
@@ -835,7 +898,79 @@ async function renderAndDeliverVerifiedCard(
       { reply_markup: MAIN_MENU_KEYBOARD }
     );
   } finally {
-    clearInterval(actionTimer);
+    if (actionTimer) clearInterval(actionTimer);
+  }
+}
+
+async function sendOtpForPrintFlow(
+  userId: number,
+  chatId: number,
+  cleanFan: string
+): Promise<void> {
+  // Authorize customer verification balance
+  const customer = await findCustomerByTelegramId(userId).catch(() => null);
+  const availableQuota = customer && typeof customer.balance === "number" ? customer.balance : 0;
+
+  if (!customer || availableQuota <= 0) {
+    clearSessionData(userId);
+    await sendTelegramMessage(
+      chatId,
+      buildInsufficientBalanceMessage(userId),
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
+    return;
+  }
+
+  // Lock state to REQUESTING_OTP
+  const reqId = `${Date.now()}-${Math.random()}`;
+  updateSession(userId, { state: "REQUESTING_OTP", fanNumber: cleanFan, activeRequestId: reqId });
+
+  await updateActiveTelegramLoading(
+    chatId,
+    "⏳ Requesting OTP from Fayda system...",
+    { action: "typing" }
+  );
+
+  try {
+    // Send OTP using customer's custom API key from database (if configured) or server default
+    const customerApiKey = customer?.faydaApiKey?.trim() || undefined;
+    const otpResponse = await requestFaydaOtp(cleanFan, customerApiKey);
+
+    // Verify request is still active
+    const current = getSession(userId, chatId);
+    if (current.activeRequestId !== reqId) return;
+
+    if (!otpResponse || !otpResponse.session) {
+      throw new Error(otpResponse?.message || "Failed to initiate OTP request from Fayda.");
+    }
+
+    updateSession(userId, {
+      state: "WAITING_FOR_OTP",
+      fanNumber: cleanFan,
+      faydaSession: otpResponse.session,
+      phone: otpResponse.phone || "",
+      activeRequestId: undefined,
+    });
+
+    const phoneInfo = otpResponse.phone ? ` to registered phone *${otpResponse.phone}*` : "";
+    await sendTelegramMessage(
+      chatId,
+      `📲 An OTP code has been sent${phoneInfo}.\n\nPlease reply with the *6-digit OTP code*:`
+    );
+  } catch (err) {
+    updateSession(userId, { state: "WAITING_FOR_FAN", fanNumber: cleanFan, activeRequestId: undefined });
+    const networkFailure = err instanceof TypeError && /fetch failed/i.test(err.message);
+    if (networkFailure) {
+      const causeCode = (err as TypeError & { cause?: { code?: string } }).cause?.code;
+      console.error("[Fayda send-otp] Network request failed:", causeCode || err.message);
+    }
+    const errMsg = networkFailure
+      ? "Could not get a response from Fayda. The OTP request may still have gone through; check your phone before trying again."
+      : err instanceof Error ? err.message : "Error contacting Fayda server";
+    await sendTelegramMessage(
+      chatId,
+      `❌ *Error Requesting OTP:*\n${errMsg}\n\nPlease check your FAN number and try again, or tap *❌ Cancel* to stop.`
+    );
   }
 }
 
@@ -852,9 +987,10 @@ async function startCardSetupFlow(
   });
 
   try {
-    await sendTelegramPlainMessage(
+    await updateActiveTelegramLoading(
       chatId,
-      "Step 1 of 2: Please choose your card template. You will choose Dark/Color next."
+      "Step 1 of 2: Please choose your card template. You will choose Dark/Color next.",
+      { action: "upload_photo", keepMessage: true }
     );
     await sendTemplatePreviewSelection(chatId);
   } catch (error) {
@@ -874,7 +1010,7 @@ async function sendPhotoStylePreviewSelection(chatId: number) {
 
   let cache: Awaited<ReturnType<typeof readTemplatePreviewCache>> = null;
   try {
-    cache = await readTemplatePreviewCache("photo-style");
+    cache = await readTemplatePreviewCacheCached("photo-style");
   } catch (error) {
     console.warn("[Telegram photo style previews] Cache lookup failed; using direct uploads:", error);
   }
@@ -957,288 +1093,11 @@ async function sendPhotoStylePreviewSelection(chatId: number) {
   });
 }
 
-// Low-level Telegram API helper: editMessageText (for updating loading messages in-place)
-export async function editTelegramMessage(
-  chatId: number,
-  messageId: number,
-  text: string,
-  extra: Record<string, any> = {}
-) {
-  try {
-    const token = getBotToken();
-    const res = await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/editMessageText`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        message_id: messageId,
-        text,
-        parse_mode: "Markdown",
-        ...extra,
-      }),
-    });
-    return await res.json().catch(() => null);
-  } catch (err) {
-    console.error(`[Telegram editMessageText failed to chat ${chatId}]:`, err);
-    return null;
-  }
-}
-
-const TELEGRAM_LOADING_MESSAGE = "\u2728 Working on your request...";
-
-function shouldShowTelegramLoading(update: any): boolean {
-  const callbackData = update?.callback_query?.data;
-  if (typeof callbackData === "string") {
-    return (
-      callbackData.startsWith("set_template:") ||
-      callbackData.startsWith("set_photo_style:") ||
-      callbackData.startsWith("demo_card:render") ||
-      callbackData.startsWith("demo_card:to_template")
-    );
-  }
-
-  const message = update?.message || update?.edited_message;
-  if (!message) return false;
-  if (message.document || message.photo) return true;
-  if (typeof message.text !== "string") return false;
-
-  const text = message.text.trim();
-  const lower = text.toLowerCase();
-  if (lower === "/start" || lower === "/restart" || lower === "/help" || lower === "/cancel") {
-    return false;
-  }
-  if (lower.includes("help") || lower.includes("cancel")) return false;
-  if (
-    lower.includes("print id card") ||
-    lower.includes("balance") ||
-    lower.includes("upload the document") ||
-    lower.includes("extract information") ||
-    lower.includes("dark / color") ||
-    lower.includes("photo style") ||
-    lower.includes("card template") ||
-    lower.includes("recharge") ||
-    lower === "template" ||
-    lower === "/template" ||
-    lower === "/templates"
-  ) {
-    return true;
-  }
-
-  const session = getSession(message.from?.id || message.chat?.id, message.chat?.id);
-  if (session.state === "WAITING_FOR_FAN" || session.state === "WAITING_FOR_OTP") return true;
-  return /^\d{16}$/.test(text.replace(/[\s-]/g, "")) || /^\d{6}$/.test(text.replace(/[\s-]/g, ""));
-}
-
-async function deleteTelegramMessage(chatId: number, messageId: number) {
-  try {
-    const token = getBotToken();
-    await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/deleteMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
-    });
-  } catch (err) {
-    // The loading message may already have been removed by Telegram or the user.
-    console.warn(`[Telegram loading message cleanup failed] chat=${chatId}:`, err);
-  }
-}
-
 export async function startTelegramLoading(update: any): Promise<() => Promise<void>> {
-  if (!shouldShowTelegramLoading(update)) return async () => {};
-
-  const incomingMessage = update?.message || update?.edited_message || update?.callback_query?.message;
-  const chatId = incomingMessage?.chat?.id;
-  if (typeof chatId !== "number") return async () => {};
-
-  const loading = await sendTelegramPlainMessage(chatId, TELEGRAM_LOADING_MESSAGE);
-  const messageId = loading?.result?.message_id;
-  if (typeof messageId !== "number") return async () => {};
-
-  let active = true;
-
-  return async () => {
-    if (!active) return;
-    active = false;
-    await deleteTelegramMessage(chatId, messageId);
-  };
-}
-
-// Low-level Telegram API helper: sendPhoto
-export async function sendTelegramPhoto(
-  chatId: number,
-  photoBuffer: Buffer,
-  filename: string,
-  caption?: string,
-  mimeType = "image/png"
-) {
-  const token = getBotToken();
-  const formData = new FormData();
-  formData.append("chat_id", String(chatId));
-
-  const blob = new Blob([new Uint8Array(photoBuffer)], { type: mimeType });
-  formData.append("photo", blob, filename);
-
-  if (caption) {
-    formData.append("caption", caption);
-    formData.append("parse_mode", "Markdown");
-  }
-
-  try {
-    const res = await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/sendPhoto`, {
-      method: "POST",
-      body: formData,
-    }, 3, 35000);
-
-    const data = await res.json().catch(() => null);
-    if (!res.ok || !data?.ok) {
-      console.error(`[Telegram sendPhoto Error] HTTP ${res.status}:`, data);
-    }
-    return data;
-  } catch (photoErr) {
-    console.error(`[Telegram sendPhoto Network Error]:`, photoErr);
-    return null;
-  }
-}
-
-// Send a Telegram-hosted photo without uploading the original bytes again.
-// Telegram file_ids are persistent and are reused by template previews.
-export async function sendTelegramPhotoFileId(
-  chatId: number,
-  fileId: string,
-  caption?: string
-) {
-  try {
-    const token = getBotToken();
-    const res = await fetchWithRetry(`${TELEGRAM_API_BASE}/bot${token}/sendPhoto`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        photo: fileId,
-        ...(caption ? { caption } : {}),
-      }),
-    });
-    const result = await res.json().catch(() => null);
-    if (!res.ok || !result?.ok) {
-      console.warn(`[Telegram sendPhoto file_id rejected] chat=${chatId} status=${res.status}:`, result);
-    }
-    return result;
-  } catch (error) {
-    console.warn(`[Telegram sendPhoto file_id failed] chat=${chatId}:`, error);
-    return null;
-  }
-}
-
-async function uploadTelegramDocument(
-  chatId: number,
-  fileBuffer: Buffer,
-  filename: string,
-  mimeType: string,
-  caption?: string,
-  maxRetries = 3,
-  timeoutMs = 120000
-) {
-  const token = getBotToken();
-  let lastError: any = null;
-
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    const formData = new FormData();
-    formData.append("chat_id", String(chatId));
-    const blob = new Blob([new Uint8Array(fileBuffer)], { type: mimeType });
-    formData.append("document", blob, filename);
-
-    if (caption) {
-      formData.append("caption", caption);
-      formData.append("parse_mode", "Markdown");
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const res = await fetch(`${TELEGRAM_API_BASE}/bot${token}/sendDocument`, {
-        method: "POST",
-        body: formData,
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.ok) {
-        console.error(`[Telegram sendDocument Error] HTTP ${res.status}:`, data);
-      }
-      return data;
-    } catch (err: any) {
-      clearTimeout(timer);
-      lastError = err;
-      const isTimeout = err?.name === "AbortError" || err?.code === "UND_ERR_CONNECT_TIMEOUT";
-      console.warn(`[Telegram sendDocument] Attempt ${attempt}/${maxRetries} failed (${isTimeout ? "Timeout" : err?.message}). Retrying...`);
-      if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 1000 * attempt));
-      }
-    }
-  }
-
-  console.error(`[Telegram sendDocument Network Error]:`, lastError);
-  return null;
-}
-
-// Low-level Telegram API helper: sendDocument (Sends uncompressed PNG file for crisp printing)
-export async function sendTelegramDocument(
-  chatId: number,
-  fileBuffer: Buffer,
-  filename: string,
-  caption?: string
-) {
-  const pngResult = await uploadTelegramDocument(
-    chatId,
-    fileBuffer,
-    filename,
-    "image/png",
-    caption,
-    3,
-    120000
-  );
-  if (pngResult?.ok) return pngResult;
-
-  console.warn("[Telegram sendDocument] PNG upload failed, retrying with compressed JPEG...");
-  try {
-    const image = await loadImage(fileBuffer);
-    const canvas = createCanvas(image.width, image.height);
-    canvas.getContext("2d").drawImage(image, 0, 0);
-    const jpegBuffer = canvas.toBuffer("image/jpeg", 80);
-    const jpegFilename = filename.replace(/\.png$/i, ".jpg");
-    console.log(`[Telegram sendDocument] Compressed JPEG size: ${jpegBuffer.length} bytes`);
-    return await uploadTelegramDocument(
-      chatId,
-      jpegBuffer,
-      jpegFilename,
-      "image/jpeg",
-      caption,
-      2,
-      60000
-    );
-  } catch (compressErr) {
-    console.error("[Telegram sendDocument] JPEG fallback failed:", compressErr);
-    return null;
-  }
-}
-
-// Send chat action (e.g. typing, upload_photo, or upload_document)
-export async function sendTelegramAction(
-  chatId: number,
-  action: "typing" | "upload_photo" | "upload_document"
-) {
-  try {
-    const token = getBotToken();
-    await fetch(`${TELEGRAM_API_BASE}/bot${token}/sendChatAction`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, action }),
-    });
-  } catch {
-    // Ignore non-fatal action errors
-  }
+  const session = createTelegramLoadingSession(update);
+  if (!session) return async () => {};
+  await session.start();
+  return () => session.cleanup();
 }
 
 // Handle Fayda API: Send OTP using shared server API key (or custom key if provided)
@@ -1252,6 +1111,7 @@ async function requestFaydaOtp(fanNumber: string, apiKey?: string) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 45_000);
   let res: Response;
+  let data: any;
   try {
     res = await fetch(`${FAYDA_BASE_URL}/send-otp`, {
       method: "POST",
@@ -1262,6 +1122,10 @@ async function requestFaydaOtp(fanNumber: string, apiKey?: string) {
       body: JSON.stringify({ fanNumber: cleanedFan }),
       signal: controller.signal,
     });
+    data = await res.json().catch((parseErr) => {
+      if (controller.signal.aborted) throw parseErr;
+      return null;
+    });
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
       throw new Error("Fayda OTP request timed out. Please try again.");
@@ -1270,8 +1134,6 @@ async function requestFaydaOtp(fanNumber: string, apiKey?: string) {
   } finally {
     clearTimeout(timeoutId);
   }
-
-  const data = await res.json().catch(() => null);
   if (!res.ok) {
     const message = data?.message || `Fayda API error (status ${res.status})`;
     console.error(`[Fayda send-otp] HTTP ${res.status}: ${message}`);
@@ -1307,9 +1169,12 @@ async function verifyFaydaOtp(otp: string, fanNumber: string, session: string, a
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
+      const data = await res.json().catch((parseErr) => {
+        clearTimeout(timeoutId);
+        if (controller.signal.aborted) throw parseErr;
+        return null;
+      });
       clearTimeout(timeoutId);
-
-      const data = await res.json().catch(() => null);
       if (!res.ok) {
         const baseMsg = data?.message || `Verification failed (status ${res.status})`;
         const msg = res.status >= 500 ? `${baseMsg} (Fayda service ${res.status}, temporary)` : baseMsg;
@@ -1469,9 +1334,34 @@ export async function handleTelegramUpdate(
   update: any,
   existingStopLoading?: () => Promise<void>
 ) {
-  const stopLoading = existingStopLoading || await startTelegramLoading(update);
+  if (existingStopLoading) {
+    try {
+      await handleTelegramUpdateInner(update);
+    } finally {
+      await existingStopLoading();
+    }
+    return;
+  }
 
+  const loadingSession = createTelegramLoadingSession(update);
+  if (!loadingSession) {
+    await handleTelegramUpdateInner(update);
+    return;
+  }
+
+  await loadingSession.start();
   try {
+    await runWithTelegramLoading(loadingSession, () => handleTelegramUpdateInner(update));
+  } catch (err) {
+    await loadingSession.replaceWithError(TELEGRAM_GENERIC_ERROR_MESSAGE);
+    throw err;
+  } finally {
+    await loadingSession.cleanup();
+  }
+}
+
+async function handleTelegramUpdateInner(update: any) {
+  {
     const incoming = update?.message || update?.edited_message || update?.callback_query?.message;
     const incomingUserId = update?.callback_query?.from?.id || incoming?.from?.id || incoming?.chat?.id;
     const incomingChatId = incoming?.chat?.id;
@@ -1548,7 +1438,11 @@ export async function handleTelegramUpdate(
           );
           return;
         }
-        await sendTelegramPlainMessage(cbChatId, "⏳ Generating card using your selected template...");
+        await updateActiveTelegramLoading(
+          cbChatId,
+          "⏳ Generating card using your selected template...",
+          { action: "upload_document" }
+        );
         await renderAndSendTemplateCardFromPdf(cbUserId, cbChatId, session.pendingDemoCard);
         await sendTelegramPlainMessage(
           cbChatId,
@@ -1591,6 +1485,27 @@ export async function handleTelegramUpdate(
       if (chosen === "color" || chosen === "bw") {
         const activeSession = getSession(cbUserId, cbChatId);
         const setupFlow = activeSession.setupFlow;
+
+        if (setupFlow === "print" && activeSession.fanNumber && !activeSession.pendingVerifiedIdData) {
+          if (!acquireUserLock(cbUserId)) return;
+          try {
+            const lockedSession = getSession(cbUserId, cbChatId);
+            if (
+              lockedSession.setupFlow !== "print" ||
+              !lockedSession.fanNumber ||
+              lockedSession.state !== "SELECTING_PHOTO_STYLE"
+            ) {
+              return;
+            }
+            await updateCustomerPhotoStyle(cbUserId, chosen).catch(() => null);
+            updateSession(cbUserId, { photoStyle: chosen });
+            await sendOtpForPrintFlow(cbUserId, cbChatId, lockedSession.fanNumber);
+          } finally {
+            releaseUserLock(cbUserId);
+          }
+          return;
+        }
+
         await updateCustomerPhotoStyle(cbUserId, chosen).catch(() => null);
         updateSession(cbUserId, {
           photoStyle: chosen,
@@ -1639,10 +1554,10 @@ export async function handleTelegramUpdate(
 
         if (setupFlow === "print" || setupFlow === "pdf") {
           updateSession(cbUserId, { state: "SELECTING_PHOTO_STYLE", setupFlow });
-          await sendTelegramPlainMessage(
+          await updateActiveTelegramLoading(
             cbChatId,
             "Step 2 of 2: Please choose Color or Dark photo style.",
-            { reply_markup: MAIN_MENU_KEYBOARD }
+            { action: "upload_photo", keepMessage: true }
           );
           try {
             await sendPhotoStylePreviewSelection(cbChatId);
@@ -1686,17 +1601,21 @@ export async function handleTelegramUpdate(
 
     // If user is in PDF Extraction mode, handle uploaded files locally and NEVER forward to admin
     const currentSession = getSession(userId, chatId);
-  if (currentSession.state === "PROCESSING_PDF") {
-    if (message.text && (message.text.trim() === "/cancel" || message.text.trim() === "❌ Cancel")) {
-      clearSessionData(userId);
-      releaseUserLock(userId);
-      await sendTelegramMessage(
-        chatId,
-        "PDF extraction session cancelled.",
-        { reply_markup: MAIN_MENU_KEYBOARD }
-      );
-      return;
-    }
+    if (currentSession.state === "PROCESSING_PDF") {
+      if (message.text && (message.text.trim() === "/cancel" || message.text.trim() === "❌ Cancel")) {
+        const activePdfJobId = currentSession.activePdfJobId;
+        clearSessionData(userId);
+        const cancelledCount = await cancelUserPdfJobs(userId, chatId, activePdfJobId);
+        releaseUserLock(userId);
+        await sendTelegramMessage(
+          chatId,
+          cancelledCount > 0
+            ? "PDF extraction cancelled. Your reserved PDF credit has been restored."
+            : "PDF session cancelled.",
+          { reply_markup: MAIN_MENU_KEYBOARD }
+        );
+        return;
+      }
     await sendTelegramPlainMessage(
       chatId,
       "⏳ Your PDF is currently being analyzed. Please wait for the report to finish."
@@ -2018,16 +1937,18 @@ export async function handleTelegramUpdate(
         return;
       }
 
-      await startCardSetupFlow(userId, chatId, "print");
-      return;
-      /*
+      clearSessionData(userId);
+      updateSession(userId, {
+        state: "WAITING_FOR_FAN",
+        chatId,
+        setupFlow: "print",
+      });
       await sendTelegramMessage(
         chatId,
         `🪪 *Fayda National ID Verification*\n\nAvailable verifications: *${availablePoints}*\n\nPlease enter your *16-digit Fayda FAN number* (e.g. \`4952 8025 7094 3927\` or without spaces):`,
         { reply_markup: MAIN_MENU_KEYBOARD }
       );
       return;
-      */
     }
 
     // 2. Validate current state transitions
@@ -2052,9 +1973,10 @@ export async function handleTelegramUpdate(
           editingDemoField: undefined,
         });
 
-        await sendTelegramPlainMessage(
+        await updateActiveTelegramLoading(
           chatId,
-          `✅ Updated ${updated[fieldKey].label} to: ${updated[fieldKey].displayValue}\nRendering updated SAMPLE / DEMO card preview...`
+          `✅ Updated ${updated[fieldKey].label} to: ${updated[fieldKey].displayValue}\nRendering updated SAMPLE / DEMO card preview...`,
+          { action: "upload_photo", keepMessage: true }
         );
         await renderAndSendDemoCard(userId, chatId, updated);
         await sendTelegramPlainMessage(
@@ -2083,7 +2005,14 @@ export async function handleTelegramUpdate(
           return;
         }
 
-        // Authorize customer verification balance
+        // If the user is retrying FAN entry after an OTP request failure, their
+        // template and photo style are already selected for this session.
+        if (session.fanNumber && session.setupFlow === "print") {
+          await sendOtpForPrintFlow(userId, chatId, cleanFan);
+          return;
+        }
+
+        // Authorize customer verification balance before showing template previews
         const customer = await findCustomerByTelegramId(userId).catch(() => null);
         const availableQuota = customer && typeof customer.balance === "number" ? customer.balance : 0;
 
@@ -2097,52 +2026,30 @@ export async function handleTelegramUpdate(
           return;
         }
 
-        // Lock state to REQUESTING_OTP
-        const reqId = `${Date.now()}-${Math.random()}`;
-        updateSession(userId, { state: "REQUESTING_OTP", activeRequestId: reqId });
-
-        await sendTelegramAction(chatId, "typing");
-        await sendTelegramMessage(chatId, "⏳ Requesting OTP from Fayda system...");
+        updateSession(userId, {
+          state: "SELECTING_TEMPLATE",
+          chatId,
+          setupFlow: "print",
+          fanNumber: cleanFan,
+          faydaSession: undefined,
+          phone: undefined,
+          activeRequestId: undefined,
+        });
 
         try {
-          // Send OTP using customer's custom API key from database (if configured) or server default
-          const customerApiKey = customer?.faydaApiKey?.trim() || undefined;
-          const otpResponse = await requestFaydaOtp(cleanFan, customerApiKey);
-
-          // Verify request is still active
-          const current = getSession(userId, chatId);
-          if (current.activeRequestId !== reqId) return;
-
-          if (!otpResponse || !otpResponse.session) {
-            throw new Error(otpResponse?.message || "Failed to initiate OTP request from Fayda.");
-          }
-
-          updateSession(userId, {
-            state: "WAITING_FOR_OTP",
-            fanNumber: cleanFan,
-            faydaSession: otpResponse.session,
-            phone: otpResponse.phone || "",
-            activeRequestId: undefined,
-          });
-
-          const phoneInfo = otpResponse.phone ? ` to registered phone *${otpResponse.phone}*` : "";
-          await sendTelegramMessage(
+          await updateActiveTelegramLoading(
             chatId,
-            `📲 An OTP code has been sent${phoneInfo}.\n\nPlease reply with the *6-digit OTP code*:`
+            "Step 1 of 2: Please choose your card template. You will choose Dark/Color next.",
+            { action: "upload_photo", keepMessage: true }
           );
-        } catch (err) {
-          updateSession(userId, { state: "WAITING_FOR_FAN", activeRequestId: undefined });
-          const networkFailure = err instanceof TypeError && /fetch failed/i.test(err.message);
-          if (networkFailure) {
-            const causeCode = (err as TypeError & { cause?: { code?: string } }).cause?.code;
-            console.error("[Fayda send-otp] Network request failed:", causeCode || err.message);
-          }
-          const errMsg = networkFailure
-            ? "Could not get a response from Fayda. The OTP request may still have gone through; check your phone before trying again."
-            : err instanceof Error ? err.message : "Error contacting Fayda server";
-          await sendTelegramMessage(
+          await sendTemplatePreviewSelection(chatId);
+        } catch (error) {
+          clearSessionData(userId);
+          console.error(`[Telegram card setup] Template selection failed for user ${userId}:`, error);
+          await sendTelegramPlainMessage(
             chatId,
-            `❌ *Error Requesting OTP:*\n${errMsg}\n\nPlease check your FAN number and try again, or tap *❌ Cancel* to stop.`
+            "⚠️ Template selection is temporarily unavailable. Please try again.",
+            { reply_markup: MAIN_MENU_KEYBOARD }
           );
         }
         break;
@@ -2179,17 +2086,19 @@ export async function handleTelegramUpdate(
         const reqId = `${Date.now()}-${Math.random()}`;
         updateSession(userId, { state: "VERIFYING_OTP", activeRequestId: reqId });
 
-        await sendTelegramMessage(
+        await updateActiveTelegramLoading(
           chatId,
-          "⏳ Verifying OTP with Fayda government service... (This may take up to 30 seconds)"
+          "⏳ Verifying OTP with Fayda government service... (This may take up to 30 seconds)",
+          { action: "typing" }
         );
 
         // Keep chat action active every 4.5s so user sees bot is alive and doesn't send duplicate OTPs
         let actionType: "typing" | "upload_document" = "typing";
-        const actionTimer = setInterval(() => {
-          sendTelegramAction(chatId, actionType).catch(() => {});
-        }, 4500);
-        sendTelegramAction(chatId, "typing").catch(() => {});
+        const actionTimer = hasActiveTelegramLoading()
+          ? null
+          : setInterval(() => {
+              sendTelegramAction(chatId, actionType).catch(() => {});
+            }, 4500);
 
         try {
           console.log(`[Bot] Verifying OTP for user ${userId}...`);
@@ -2209,7 +2118,7 @@ export async function handleTelegramUpdate(
           // Verify request is still active
           const current = getSession(userId, chatId);
           if (current.activeRequestId !== reqId) {
-            clearInterval(actionTimer);
+            if (actionTimer) clearInterval(actionTimer);
             return;
           }
 
@@ -2221,28 +2130,19 @@ export async function handleTelegramUpdate(
 
           console.log(`[Bot] Mapping Fayda response data...`);
           const idData = mapFaydaJsonResponseToIdData(verifyResponse.data);
+          const selectedTemplate: CardTemplateId =
+            current.cardTemplate || customerRecord?.cardTemplate || "template1";
+          const selectedPhotoStyle: BotPhotoStyle =
+            current.photoStyle || customerRecord?.photoStyle || "color";
           updateSession(userId, {
-            state: "SELECTING_TEMPLATE",
-            setupFlow: "print",
-            pendingVerifiedIdData: idData,
+            state: "GENERATING_CARD",
+            cardTemplate: selectedTemplate,
+            photoStyle: selectedPhotoStyle,
+            pendingVerifiedIdData: undefined,
             activeRequestId: undefined,
           });
-          clearInterval(actionTimer);
-          await sendTelegramMessage(
-            chatId,
-            "✅ Verification successful. Step 1 of 2: choose your card template. Dark/Color will be selected next."
-          );
-          try {
-            await sendTemplatePreviewSelection(chatId);
-          } catch (selectionError) {
-            clearSessionData(userId);
-            console.error(`[Bot] Post-verification template selection failed for user ${userId}:`, selectionError);
-            await sendTelegramPlainMessage(
-              chatId,
-              "⚠️ Template selection is temporarily unavailable. Please tap Print ID Card to start again.",
-              { reply_markup: MAIN_MENU_KEYBOARD }
-            );
-          }
+          if (actionTimer) clearInterval(actionTimer);
+          await renderAndDeliverVerifiedCard(userId, chatId, idData);
           return;
 
           /*
@@ -2300,7 +2200,7 @@ export async function handleTelegramUpdate(
           );
           */
         } catch (err) {
-          clearInterval(actionTimer);
+          if (actionTimer) clearInterval(actionTimer);
           console.error(`[Bot] Verification error for user ${userId}:`, err);
           const errMsg = err instanceof Error ? err.message : "Verification error occurred";
           const isRejected = (err as any)?.faydaRejected === true;
@@ -2345,7 +2245,5 @@ export async function handleTelegramUpdate(
     } finally {
       releaseUserLock(userId);
     }
-  } finally {
-    await stopLoading();
   }
 }

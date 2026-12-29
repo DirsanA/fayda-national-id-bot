@@ -3,13 +3,13 @@ import type {
   DocumentMetadata,
   PageExtraction,
   PositionedTextItem,
-} from "./types";
+} from "@/lib/pdf-extractor/types";
 import {
   DEFAULT_MAX_PDF_BYTES,
   DEFAULT_MAX_PDF_PAGES,
   DEFAULT_MIN_TEXT_CHARS_FOR_NON_SCANNED,
   DEFAULT_OCR_MAX_PAGES,
-} from "./types";
+} from "@/lib/pdf-extractor/types";
 import { recognizePageImage } from "./ocr";
 import { extractDigitalIdMedia, type MediaExtractionResult } from "./media-extractor";
 

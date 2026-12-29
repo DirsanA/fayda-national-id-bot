@@ -19,6 +19,7 @@ export async function POST(req: NextRequest) {
     const res = await fetch(`${FAYDA_BASE_URL}/balance`, {
       method: "GET",
       headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(15000),
     });
 
     const data = await res.json().catch(() => null);

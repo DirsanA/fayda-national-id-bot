@@ -22,17 +22,21 @@ export async function GET(req: NextRequest) {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 25000);
-
-    const res = await fetch(`${BASE_URL}/balance`, {
-      method: "GET",
-      headers: {
-        "x-api-key": apiKey,
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    const data = await res.json().catch(() => null);
+    timer.unref?.();
+    let res: Response;
+    let data: any;
+    try {
+      res = await fetch(`${BASE_URL}/balance`, {
+        method: "GET",
+        headers: {
+          "x-api-key": apiKey,
+        },
+        signal: controller.signal,
+      });
+      data = await res.json().catch(() => null);
+    } finally {
+      clearTimeout(timer);
+    }
     if (!res.ok) {
       return NextResponse.json(
         {
@@ -52,16 +56,13 @@ export async function GET(req: NextRequest) {
     let customerCount = 0;
     try {
       const col = await getCustomersCollection();
-      const [agg, count] = await Promise.all([
-        col
-          .aggregate<{ total: number }>([
-            { $group: { _id: null, total: { $sum: "$balance" } } },
-          ])
-          .toArray(),
-        col.countDocuments(),
-      ]);
+      const agg = await col
+        .aggregate<{ total: number; count: number }>([
+          { $group: { _id: null, total: { $sum: "$balance" }, count: { $sum: 1 } } },
+        ])
+        .toArray();
       allocatedPoints = agg.length > 0 && typeof agg[0].total === "number" ? agg[0].total : 0;
-      customerCount = count;
+      customerCount = agg.length > 0 && typeof agg[0].count === "number" ? agg[0].count : 0;
     } catch (dbErr) {
       console.error("[Fayda Balance API] MongoDB aggregate error:", dbErr);
     }

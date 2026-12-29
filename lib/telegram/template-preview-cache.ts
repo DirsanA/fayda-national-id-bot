@@ -134,11 +134,41 @@ export async function readTemplatePreviewCache(
   return collection.findOne({ _id: cacheId });
 }
 
+const PREVIEW_DOC_TTL_MS = 10_000;
+const previewDocMemo = new Map<PreviewCacheId, { doc: TemplatePreviewCacheDocument | null; expiresAt: number }>();
+const inFlightPreviewDocReads = new Map<PreviewCacheId, Promise<TemplatePreviewCacheDocument | null>>();
+
+export function invalidateTemplatePreviewDocMemo(cacheId?: PreviewCacheId) {
+  if (cacheId) previewDocMemo.delete(cacheId);
+  else previewDocMemo.clear();
+}
+
+export async function readTemplatePreviewCacheCached(
+  cacheId: PreviewCacheId = "default"
+): Promise<TemplatePreviewCacheDocument | null> {
+  const now = Date.now();
+  const cached = previewDocMemo.get(cacheId);
+  if (cached && cached.expiresAt > now) return cached.doc;
+  const inflight = inFlightPreviewDocReads.get(cacheId);
+  if (inflight) return inflight;
+  const promise = readTemplatePreviewCache(cacheId)
+    .then((doc) => {
+      previewDocMemo.set(cacheId, { doc, expiresAt: Date.now() + PREVIEW_DOC_TTL_MS });
+      return doc;
+    })
+    .finally(() => {
+      inFlightPreviewDocReads.delete(cacheId);
+    });
+  inFlightPreviewDocReads.set(cacheId, promise);
+  return promise;
+}
+
 export async function saveTemplatePreviewEntries(
   entries: Partial<Record<PreviewAssetId, TemplatePreviewEntry>>,
   cacheId: PreviewCacheId = "default"
 ): Promise<void> {
   if (Object.keys(entries).length === 0) return;
+  invalidateTemplatePreviewDocMemo(cacheId);
   const collection = await getCacheCollection();
   const setFields: Record<string, unknown> = { updatedAt: new Date() };
   for (const [templateId, entry] of Object.entries(entries)) {
@@ -200,6 +230,7 @@ export async function releaseTemplatePreviewCacheLock(
   cacheId: PreviewCacheId = "default"
 ): Promise<void> {
   const collection = await getCacheCollection();
+  invalidateTemplatePreviewDocMemo(cacheId);
   await collection.updateOne(
     { _id: cacheId, "lock.token": token },
     { $unset: { lock: "" }, $set: { updatedAt: new Date() } }

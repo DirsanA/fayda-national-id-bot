@@ -20,8 +20,16 @@ export async function getMongoClient(): Promise<MongoClient> {
   }
 
   if (!global._mongoClientPromise) {
-    client = new MongoClient(uri, { monitorCommands: true });
+    client = new MongoClient(uri, {
+      monitorCommands: true,
+      maxPoolSize: 10,
+      minPoolSize: 0,
+      maxIdleTimeMS: 60_000,
+      serverSelectionTimeoutMS: 5_000,
+      connectTimeoutMS: 10_000,
+    });
     client.on("commandSucceeded", (event) => {
+      if (event.duration < 200 && process.env.MONGODB_VERBOSE_METRICS !== "true") return;
       console.info(JSON.stringify({
         metric: "mongodb_command_ms",
         command: event.commandName,

@@ -1,0 +1,12 @@
+node_modules
+pdf-worker/node_modules
+pdf-worker/dist
+.next
+.git
+.env
+.env.*
+*.log
+*.tsbuildinfo
+*.traineddata
+docs
+scratch

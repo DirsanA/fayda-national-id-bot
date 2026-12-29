@@ -91,23 +91,24 @@ async function ensurePdfCustomer(telegramUserId: number) {
     };
     historyDefaults.pdfCredits = Math.max(0, historyDefaults.pdfCredits);
   }
-  await col.updateOne(
-    { telegramUserId },
-    {
-      $setOnInsert: {
-        telegramUserId,
-        balance: 0,
-        usedCount: 0,
-        cardTemplate: "template1",
-        createdAt: now,
-        ...historyDefaults,
-        pdfFreeTrialsGranted: 2,
+  if (!alreadyExists) {
+    await col.updateOne(
+      { telegramUserId },
+      {
+        $setOnInsert: {
+          telegramUserId,
+          balance: 0,
+          usedCount: 0,
+          cardTemplate: "template1",
+          createdAt: now,
+          ...historyDefaults,
+          pdfFreeTrialsGranted: 2,
+        },
+        $set: { updatedAt: now },
       },
-      $set: { updatedAt: now },
-    },
-    { upsert: true }
-  );
-  invalidateCustomerCache(telegramUserId);
+      { upsert: true }
+    );
+  }
   await col.updateOne(
     { telegramUserId },
     [
@@ -158,20 +159,36 @@ export async function initializeLegacyPdfTrialAllowances() {
   return legacyAllowanceMigration;
 }
 
-export async function getPdfEntitlementSummary(telegramUserId: number) {
-  const customerCol = await ensurePdfCustomer(telegramUserId);
-  const customer = await customerCol.findOne(
-    { telegramUserId },
-    { projection: {
-      pdfFreeTrialsUsed: 1,
-      pdfFreeTrialsGranted: 1,
-      pdfFreeTrialsReserved: 1,
-      pdfFreeTrialsRevoked: 1,
-      pdfCredits: 1,
-      pdfCreditsReserved: 1,
-      pdfSuccessfulExtractions: 1,
-    } }
+const PDF_SUMMARY_PROJECTION = {
+  pdfFreeTrialsUsed: 1,
+  pdfFreeTrialsGranted: 1,
+  pdfFreeTrialsReserved: 1,
+  pdfFreeTrialsRevoked: 1,
+  pdfCredits: 1,
+  pdfCreditsReserved: 1,
+  pdfSuccessfulExtractions: 1,
+};
+
+function hasNumericSummaryFields(customer: Record<string, any> | null): boolean {
+  return Boolean(
+    customer &&
+    typeof customer.pdfFreeTrialsUsed === "number" &&
+    typeof customer.pdfFreeTrialsGranted === "number" &&
+    typeof customer.pdfFreeTrialsReserved === "number" &&
+    typeof customer.pdfFreeTrialsRevoked === "number" &&
+    typeof customer.pdfCredits === "number" &&
+    typeof customer.pdfCreditsReserved === "number" &&
+    typeof customer.pdfSuccessfulExtractions === "number"
   );
+}
+
+export async function getPdfEntitlementSummary(telegramUserId: number) {
+  const directCol = await getCustomersCollection();
+  let customer = await directCol.findOne({ telegramUserId }, { projection: PDF_SUMMARY_PROJECTION });
+  if (!hasNumericSummaryFields(customer)) {
+    const customerCol = await ensurePdfCustomer(telegramUserId);
+    customer = await customerCol.findOne({ telegramUserId }, { projection: PDF_SUMMARY_PROJECTION });
+  }
   const freeTrialsUsed = customer?.pdfFreeTrialsUsed ?? 0;
   const freeTrialsReserved = customer?.pdfFreeTrialsReserved ?? 0;
   const freeTrialsGranted = customer?.pdfFreeTrialsGranted ?? 2;
@@ -232,10 +249,20 @@ export async function reservePdfEntitlement(args: {
 }): Promise<ReservationResult> {
   const customerCol = await ensurePdfCustomer(args.telegramUserId);
   const txCol = await transactions();
-  const beforeRecovery = await customerCol.findOne({ telegramUserId: args.telegramUserId });
+  const reservationStateProjection = {
+    pdfReservations: 1,
+    pdfFinalizedRequestIds: 1,
+    pdfReleasedRequestIds: 1,
+  };
+  const beforeRecovery = await customerCol.findOne(
+    { telegramUserId: args.telegramUserId },
+    { projection: reservationStateProjection }
+  );
   const staleBefore = new Date(Date.now() - 15 * 60 * 1000);
+  let recoveredStale = false;
   for (const stale of beforeRecovery?.pdfReservations || []) {
     if (stale.reservedAt < staleBefore) {
+      recoveredStale = true;
       await saveReservationRecord(
         stale.requestId,
         args.telegramUserId,
@@ -249,7 +276,9 @@ export async function reservePdfEntitlement(args: {
   const previous = await txCol.findOne({ requestId: args.requestId });
   if (previous && previous.status !== "reserved") return { status: previous.status };
 
-  const current = await customerCol.findOne({ telegramUserId: args.telegramUserId });
+  const current = recoveredStale
+    ? await customerCol.findOne({ telegramUserId: args.telegramUserId }, { projection: reservationStateProjection })
+    : beforeRecovery;
   const active = current?.pdfReservations?.find((reservation) => reservation.requestId === args.requestId);
   if (active) {
     await saveReservationRecord(args.requestId, args.telegramUserId, args.telegramUpdateId, args.telegramFileId, active.creditType);
@@ -272,19 +301,19 @@ export async function reservePdfEntitlement(args: {
   const free = await customerCol.findOneAndUpdate(
     { ...baseFilter, $expr: { $lt: [{ $add: [{ $ifNull: ["$pdfFreeTrialsUsed", 0] }, { $ifNull: ["$pdfFreeTrialsReserved", 0] }, { $ifNull: ["$pdfFreeTrialsRevoked", 0] }] }, { $ifNull: ["$pdfFreeTrialsGranted", 2] }] } },
     { $push: { pdfReservations: { requestId: args.requestId, creditType: "free_trial", reservedAt: now, telegramUpdateId: args.telegramUpdateId, telegramFileId: args.telegramFileId } }, $inc: { pdfFreeTrialsReserved: 1 }, $set: { updatedAt: now } },
-    { returnDocument: "after" }
+    { returnDocument: "after", projection: { _id: 1 } }
   );
   let creditType: PdfCreditType | null = free ? "free_trial" : null;
   if (!creditType) {
     const credit = await customerCol.findOneAndUpdate(
       { ...baseFilter, $expr: { $gt: [{ $subtract: [{ $ifNull: ["$pdfCredits", 0] }, { $ifNull: ["$pdfCreditsReserved", 0] }] }, 0] } },
       { $push: { pdfReservations: { requestId: args.requestId, creditType: "pdf_credit", reservedAt: now, telegramUpdateId: args.telegramUpdateId, telegramFileId: args.telegramFileId } }, $inc: { pdfCreditsReserved: 1 }, $set: { updatedAt: now } },
-      { returnDocument: "after" }
+      { returnDocument: "after", projection: { _id: 1 } }
     );
     if (credit) creditType = "pdf_credit";
   }
   if (!creditType) {
-    const racedReservation = await customerCol.findOne({ telegramUserId: args.telegramUserId });
+    const racedReservation = await customerCol.findOne({ telegramUserId: args.telegramUserId }, { projection: { pdfReservations: 1 } });
     const existingReservation = racedReservation?.pdfReservations?.find((reservation) => reservation.requestId === args.requestId);
     if (existingReservation) {
       await saveReservationRecord(args.requestId, args.telegramUserId, args.telegramUpdateId, args.telegramFileId, existingReservation.creditType);
@@ -304,7 +333,10 @@ export async function finalizePdfEntitlement(requestId: string, succeeded: boole
 
   const customerCol = await getCustomersCollection();
   const now = new Date();
-  const current = await customerCol.findOne({ telegramUserId: tx.telegramUserId });
+  const current = await customerCol.findOne(
+    { telegramUserId: tx.telegramUserId },
+    { projection: { pdfReservations: 1, pdfFinalizedRequestIds: 1, pdfReleasedRequestIds: 1 } }
+  );
   if (current?.pdfFinalizedRequestIds?.includes(requestId)) {
     await txCol.updateOne({ requestId, status: "reserved" }, { $set: { status: "succeeded", completedAt: now, creditAdjustment: { reserved: 1, consumed: tx.creditType === "pdf_credit" ? 1 : 0, refunded: 0 } }, $unset: { leaseUntil: "" } });
     return "succeeded";

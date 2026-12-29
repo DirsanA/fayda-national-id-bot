@@ -4,7 +4,7 @@ import type {
   PageExtraction,
   PersonalInformation,
   PositionedTextItem,
-} from "./types";
+} from "@/lib/pdf-extractor/types";
 
 export type ExtractableFieldKey =
   | keyof PersonalInformation

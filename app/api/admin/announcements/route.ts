@@ -3,7 +3,7 @@ import { isAdminRequest } from "@/lib/admin-auth";
 import { ObjectId } from "mongodb";
 import { getAnnouncementsCollection, AnnouncementDocument } from "@/lib/models/announcement";
 import { getCustomersCollection } from "@/lib/models/customer";
-import { sendTelegramMessage } from "@/lib/telegram/bot-service";
+import { sendTelegramMessage } from "@/lib/telegram/telegram-api";
 
 // Helper to broadcast announcement to all registered customers
 async function broadcastAnnouncement(title: string, message: string): Promise<{ sent: number; total: number }> {

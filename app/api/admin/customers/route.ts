@@ -16,7 +16,22 @@ export async function GET(req: NextRequest) {
   if (!isAdminRequest(req)) return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
   try {
     const col = await getCustomersCollection();
-    const customers = await col.find({}).sort({ updatedAt: -1 }).toArray();
+    const customers = await col.find({}, {
+      projection: {
+        telegramUserId: 1,
+        telegramUsername: 1,
+        faydaApiKey: 1,
+        balance: 1,
+        usedCount: 1,
+        pdfCredits: 1,
+        pdfCreditsReserved: 1,
+        pdfFreeTrialsUsed: 1,
+        pdfFreeTrialsRevoked: 1,
+        pdfSuccessfulExtractions: 1,
+        cardTemplate: 1,
+        updatedAt: 1,
+      },
+    }).sort({ updatedAt: -1 }).toArray();
 
     const mapped = customers.map((cust) => {
       const balance = typeof cust.balance === "number" ? cust.balance : 0;
@@ -82,6 +97,7 @@ async function acquireAdjustmentLock(): Promise<() => void> {
 // In-memory cache for provider balance to prevent slow external API calls from blocking admin actions
 let cachedProviderPoints: number | null = null;
 let lastCacheTime = 0;
+let inFlightProviderBalanceFetch: Promise<number | null> | null = null;
 const CACHE_TTL_MS = 60 * 1000; // 60 seconds
 
 // Helper to query live available points of default admin Fayda key
@@ -98,34 +114,41 @@ async function fetchDefaultAdminProviderBalance(): Promise<number | null> {
     return cachedProviderPoints; // fallback if available
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25000); // 25s timeout for high-latency connections
-  try {
-    const res = await fetch(`${FAYDA_BASE_URL}/balance`, {
-      method: "GET",
-      headers: { "x-api-key": apiKey },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) {
-      console.warn(`[Admin] Live provider balance query failed (HTTP ${res.status}): ${res.statusText}`);
-      return cachedProviderPoints; // fallback to last known balance
+  if (inFlightProviderBalanceFetch) return inFlightProviderBalanceFetch;
+  inFlightProviderBalanceFetch = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000); // 25s timeout for high-latency connections
+    timer.unref?.();
+    try {
+      const res = await fetch(`${FAYDA_BASE_URL}/balance`, {
+        method: "GET",
+        headers: { "x-api-key": apiKey },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        console.warn(`[Admin] Live provider balance query failed (HTTP ${res.status}): ${res.statusText}`);
+        return cachedProviderPoints; // fallback to last known balance
+      }
+      const data = await res.json().catch(() => null);
+      const points = Number(
+        data?.remainingPoints ?? data?.points ?? data?.balance ?? data?.credit ?? 0
+      );
+      if (!isNaN(points)) {
+        cachedProviderPoints = points;
+        lastCacheTime = Date.now();
+        return points;
+      }
+      return cachedProviderPoints;
+    } catch (err) {
+      console.warn("[Admin] Live provider balance network error / timeout, using fallback:", err);
+      return cachedProviderPoints;
+    } finally {
+      clearTimeout(timer);
     }
-    const data = await res.json().catch(() => null);
-    const points = Number(
-      data?.remainingPoints ?? data?.points ?? data?.balance ?? data?.credit ?? 0
-    );
-    if (!isNaN(points)) {
-      cachedProviderPoints = points;
-      lastCacheTime = Date.now();
-      return points;
-    }
-    return cachedProviderPoints;
-  } catch (err) {
-    clearTimeout(timer);
-    console.warn("[Admin] Live provider balance network error / timeout, using fallback:", err);
-    return cachedProviderPoints;
-  }
+  })().finally(() => {
+    inFlightProviderBalanceFetch = null;
+  });
+  return inFlightProviderBalanceFetch;
 }
 
 // Helper to calculate the remaining available balance in the default admin pool:

@@ -33,6 +33,8 @@ export interface UserSession {
   requestCount: number;
   lastRequestTime: number;
   activeRequestId?: string;
+  activePdfJobId?: string;
+  pdfAttemptId?: string;
   setupFlow?: "print" | "pdf";
   pendingVerifiedIdData?: EthiopianIdData;
   cardTemplate?: "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
@@ -132,67 +134,163 @@ function loadSessions(): Map<number, UserSession> {
 }
 
 // Attach in-memory session map to globalThis so Next.js hot module reloads (HMR) during dev do not wipe active sessions
+const MAX_CACHED_SESSIONS = 5000;
+
 const globalForSessions = globalThis as unknown as {
   inMemorySessions?: Map<number, UserSession>;
+  lastRemoteSyncAt?: Map<number, number>;
   saveTimeout?: NodeJS.Timeout | null;
   isSaving?: boolean;
+  pendingFileWrite?: Promise<void>;
+  fileWriteAgain?: boolean;
+  cachedFileSessions?: Map<number, UserSession>;
+  cachedFileLoadAt?: number;
 };
 
 if (!globalForSessions.inMemorySessions) {
   globalForSessions.inMemorySessions = loadSessions();
 }
+if (!globalForSessions.lastRemoteSyncAt) {
+  globalForSessions.lastRemoteSyncAt = new Map();
+}
 const inMemorySessions = globalForSessions.inMemorySessions;
+const lastRemoteSyncAt = globalForSessions.lastRemoteSyncAt;
 const persistenceQueue = new Map<number, Promise<void>>();
+const inFlightHydrations = new Map<string, Promise<UserSession>>();
+
+function boundSessionCaches() {
+  if (inMemorySessions.size <= MAX_CACHED_SESSIONS && lastRemoteSyncAt.size <= MAX_CACHED_SESSIONS) return;
+  const now = Date.now();
+  for (const [uid, s] of inMemorySessions) {
+    if (now - s.updatedAt > SESSION_TTL_MS) inMemorySessions.delete(uid);
+  }
+  for (const uid of lastRemoteSyncAt.keys()) {
+    if (!inMemorySessions.has(uid)) lastRemoteSyncAt.delete(uid);
+  }
+  while (inMemorySessions.size > MAX_CACHED_SESSIONS) {
+    const oldest = inMemorySessions.keys().next().value;
+    if (oldest === undefined) break;
+    inMemorySessions.delete(oldest);
+    lastRemoteSyncAt.delete(oldest);
+  }
+  while (lastRemoteSyncAt.size > MAX_CACHED_SESSIONS) {
+    const oldest = lastRemoteSyncAt.keys().next().value;
+    if (oldest === undefined) break;
+    lastRemoteSyncAt.delete(oldest);
+  }
+}
+
+function remoteSyncTtlForState(state: SessionState): number {
+  if (state === "PROCESSING_PDF") return 2000;
+  if (state === "IDLE" || state === "COMPLETED" || state === "CANCELLED") return 15000;
+  return 5000;
+}
 
 function queuePersistentSession(session: UserSession) {
-  const previous = persistenceQueue.get(session.userId) || Promise.resolve();
+  const snapshot: UserSession = { ...session };
+  const previous = persistenceQueue.get(snapshot.userId) || Promise.resolve();
   const next = previous
     .catch(() => undefined)
-    .then(() => saveTelegramSession(session))
+    .then(() => saveTelegramSession(snapshot))
     .catch(() => undefined);
-  persistenceQueue.set(session.userId, next);
+  persistenceQueue.set(snapshot.userId, next);
   void next.finally(() => {
-    if (persistenceQueue.get(session.userId) === next) persistenceQueue.delete(session.userId);
+    if (persistenceQueue.get(snapshot.userId) === next) persistenceQueue.delete(snapshot.userId);
   });
 }
 
 export async function hydrateSession(userId: number, chatId: number): Promise<UserSession> {
-  try {
-    const local = inMemorySessions.get(userId);
-    const remote = await loadTelegramSession(userId);
-    if (local && (!remote || local.updatedAt >= remote.updatedAt)) {
-      return local;
-    }
-    if (remote && Date.now() - remote.updatedAt <= SESSION_TTL_MS) {
-      const hydrated = { ...remote, chatId, updatedAt: Date.now() };
-      inMemorySessions.set(userId, hydrated);
-      return hydrated;
-    }
-  } catch {
-    // Local memory/file fallback keeps development usable if MongoDB is down.
+  const now = Date.now();
+  const local = inMemorySessions.get(userId);
+  if (
+    local &&
+    now - local.updatedAt <= SESSION_TTL_MS &&
+    now - (lastRemoteSyncAt.get(userId) || 0) < remoteSyncTtlForState(local.state)
+  ) {
+    return local;
   }
-  return getSession(userId, chatId);
+
+  const key = `${userId}:${chatId}`;
+  const existing = inFlightHydrations.get(key);
+  if (existing) return existing;
+
+  const run = (async () => {
+    try {
+      const latestLocal = inMemorySessions.get(userId);
+      const remote = await loadTelegramSession(userId);
+      lastRemoteSyncAt.set(userId, Date.now());
+      if (latestLocal && (!remote || latestLocal.updatedAt >= remote.updatedAt)) {
+        return latestLocal;
+      }
+      if (remote && Date.now() - remote.updatedAt <= SESSION_TTL_MS) {
+        const hydrated = { ...remote, chatId, updatedAt: Date.now() };
+        inMemorySessions.set(userId, hydrated);
+        boundSessionCaches();
+        return hydrated;
+      }
+    } catch {
+      // Local memory/file fallback keeps development usable if MongoDB is down.
+    }
+    return getSession(userId, chatId);
+  })();
+
+  inFlightHydrations.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightHydrations.get(key) === run) inFlightHydrations.delete(key);
+  }
 }
 
-function saveSessionsNow() {
-  try {
-    ensureStorageDir();
-    const now = Date.now();
-    const validSessions = Array.from(inMemorySessions.values()).filter(
-      (s) => now - s.updatedAt < SESSION_TTL_MS
-    );
-    fs.writeFileSync(SESSIONS_FILE, JSON.stringify(validSessions), "utf-8");
-  } catch (err) {
-    console.error("Failed to write sessions to file:", err);
+function loadSessionsCached(): Map<number, UserSession> {
+  const now = Date.now();
+  if (globalForSessions.cachedFileSessions && now - (globalForSessions.cachedFileLoadAt || 0) < 2000) {
+    return globalForSessions.cachedFileSessions;
   }
+  const loaded = loadSessions();
+  globalForSessions.cachedFileSessions = loaded;
+  globalForSessions.cachedFileLoadAt = now;
+  return loaded;
+}
+
+function saveSessionsNow(): Promise<void> {
+  globalForSessions.fileWriteAgain = true;
+  if (globalForSessions.pendingFileWrite) return globalForSessions.pendingFileWrite;
+
+  const run = (async () => {
+    try {
+      do {
+        globalForSessions.fileWriteAgain = false;
+        ensureStorageDir();
+        const now = Date.now();
+        const validSessions = Array.from(inMemorySessions.values()).filter(
+          (s) => now - s.updatedAt < SESSION_TTL_MS
+        );
+        const payload = JSON.stringify(validSessions);
+        const tmpFile = `${SESSIONS_FILE}.${process.pid}.tmp`;
+        await fs.promises.writeFile(tmpFile, payload, "utf-8");
+        await fs.promises.rename(tmpFile, SESSIONS_FILE);
+        globalForSessions.cachedFileSessions = undefined;
+      } while (globalForSessions.fileWriteAgain);
+    } catch (err) {
+      console.error("Failed to write sessions to file:", err);
+    }
+  })();
+
+  globalForSessions.pendingFileWrite = run;
+  void run.finally(() => {
+    if (globalForSessions.pendingFileWrite === run) globalForSessions.pendingFileWrite = undefined;
+  });
+  return run;
 }
 
 function scheduleSaveSessions() {
   if (globalForSessions.saveTimeout) return;
-  globalForSessions.saveTimeout = setTimeout(async () => {
+  globalForSessions.saveTimeout = setTimeout(() => {
     globalForSessions.saveTimeout = null;
-    saveSessionsNow();
+    void saveSessionsNow();
   }, 100);
+  globalForSessions.saveTimeout.unref?.();
 }
 
 export function getSession(userId: number, chatId: number): UserSession {
@@ -201,10 +299,10 @@ export function getSession(userId: number, chatId: number): UserSession {
 
   // If not found in memory, try refreshing from file before creating a blank IDLE session
   if (!session) {
-    const fileSessions = loadSessions();
+    const fileSessions = loadSessionsCached();
     const fromFile = fileSessions.get(userId);
     if (fromFile && now - fromFile.updatedAt <= SESSION_TTL_MS) {
-      session = fromFile;
+      session = { ...fromFile };
       inMemorySessions.set(userId, session);
     }
   }
@@ -219,6 +317,7 @@ export function getSession(userId: number, chatId: number): UserSession {
       lastRequestTime: now,
     };
     inMemorySessions.set(userId, session);
+    boundSessionCaches();
     scheduleSaveSessions();
   }
 
@@ -242,6 +341,7 @@ export function updateSession(userId: number, partial: Partial<UserSession>): Us
   };
 
   inMemorySessions.set(userId, updated);
+  boundSessionCaches();
   queuePersistentSession(updated);
 
   // For critical OTP state transitions, save immediately to disk so hot-reloads or restarts never lose OTP state
@@ -256,7 +356,7 @@ export function updateSession(userId: number, partial: Partial<UserSession>): Us
     partial.state === "REVIEWING_PDF_CARD" ||
     partial.state === "EDITING_PDF_FIELD"
   ) {
-    saveSessionsNow();
+    void saveSessionsNow();
   } else {
     scheduleSaveSessions();
   }
@@ -273,13 +373,15 @@ export function clearSessionData(userId: number) {
     delete session.faydaSession;
     delete session.phone;
     delete session.activeRequestId;
+    delete session.activePdfJobId;
+    delete session.pdfAttemptId;
     delete session.setupFlow;
     delete session.pendingVerifiedIdData;
     delete session.pendingDemoCard;
     delete session.editingDemoField;
     session.updatedAt = Date.now();
     queuePersistentSession(session);
-    scheduleSaveSessions();
+    void saveSessionsNow();
   }
 }
 

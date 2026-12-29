@@ -1,6 +1,8 @@
 import type { RenderedPdf } from "@/types/print";
 import type { EthiopianIdData } from "@/types/id-card";
 import { QR_CODE_PLACEHOLDER } from "@/lib/qr/generator";
+import { convertGregorianToEthiopian } from "@/lib/date-utils";
+export { convertGregorianToEthiopian };
 
 // Default template coordinates on a 595.28 x 841.89 pt page
 const PAGE_WIDTH_PT = 595.28;
@@ -256,28 +258,6 @@ export function removePhotoBackground(photoDataUrl: string): Promise<string> {
     img.onerror = () => resolve(photoDataUrl);
     img.src = photoDataUrl;
   });
-}
-
-export function convertGregorianToEthiopian(date: Date = new Date()): { year: number; month: number; day: number; formatted: string } {
-  const gYear = date.getFullYear();
-  const gMonth = date.getMonth() + 1;
-  const gDay = date.getDate();
-
-  const a = Math.floor((14 - gMonth) / 12);
-  const y = gYear + 4800 - a;
-  const m = gMonth + 12 * a - 3;
-  const jdn = gDay + Math.floor((153 * m + 2) / 5) + 365 * y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400) - 32045;
-
-  const ethJdnOffset = 1723856;
-  const r = (jdn - ethJdnOffset) % 1461;
-  const n = (r % 365) + 365 * Math.floor(r / 1460);
-  const ethYear = 4 * Math.floor((jdn - ethJdnOffset) / 1461) + Math.floor(r / 365) - Math.floor(r / 1460);
-  const ethMonth = Math.floor(n / 30) + 1;
-  const ethDay = (n % 30) + 1;
-
-  const mm = String(ethMonth).padStart(2, "0");
-  const dd = String(ethDay).padStart(2, "0");
-  return { year: ethYear, month: ethMonth, day: ethDay, formatted: `${ethYear}/${mm}/${dd}` };
 }
 
 export function extractFanNumber(

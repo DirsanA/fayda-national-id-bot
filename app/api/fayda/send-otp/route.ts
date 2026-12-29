@@ -34,6 +34,7 @@ export async function POST(req: NextRequest) {
         "x-api-key": apiKey,
       },
       body: JSON.stringify({ fanNumber: cleanedFan }),
+      signal: AbortSignal.timeout(45000),
     });
 
     const data = await res.json().catch(() => null);

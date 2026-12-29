@@ -1,5 +1,4 @@
 import { after, NextRequest, NextResponse } from "next/server";
-import { handleTelegramUpdate, startTelegramLoading } from "@/lib/telegram/bot-service";
 import { claimTelegramUpdate } from "@/lib/models/telegram-update";
 
 export const dynamic = "force-dynamic";
@@ -91,23 +90,53 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: true });
       }
       processedUpdates.add(updateId);
-      // Clean set if it grows over 5,000 entries
-      if (processedUpdates.size > 5000) {
-        processedUpdates.clear();
-      }
-
-      try {
-        const claimed = await Promise.race([
-          claimTelegramUpdate(updateId),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
-        ]);
-        if (claimed === false) return NextResponse.json({ ok: true });
-        // A temporary MongoDB outage falls back to the local update set. The
-        // webhook remains responsive and can be retried after the outage.
-      } catch (error) {
-        console.error("[Telegram Webhook] Durable update claim failed; using local dedupe:", error);
+      // Evict oldest entries FIFO rather than wiping dedupe history all at once.
+      while (processedUpdates.size > 5000) {
+        const oldest = processedUpdates.values().next().value;
+        if (oldest === undefined) break;
+        processedUpdates.delete(oldest);
       }
     }
+
+    const scheduleHandleUpdate = (opLabel: string, updateType: string) => {
+      after(async () => {
+        const workStartedAt = performance.now();
+        if (typeof updateId === "number") {
+          let claimTimer: NodeJS.Timeout | undefined;
+          try {
+            const claimed = await Promise.race([
+              claimTelegramUpdate(updateId),
+              new Promise<null>((resolve) => {
+                claimTimer = setTimeout(() => resolve(null), 4000);
+                claimTimer.unref?.();
+              }),
+            ]);
+            if (claimed === false) {
+              console.info(JSON.stringify({ metric: "telegram_update_deduped_durable", update_id: updateId }));
+              return;
+            }
+          } catch (error) {
+            console.error("[Telegram Webhook] Durable update claim failed; using local dedupe:", error);
+          } finally {
+            if (claimTimer) clearTimeout(claimTimer);
+          }
+        }
+
+        try {
+          const { handleTelegramUpdate } = await import("@/lib/telegram/bot-service");
+          await handleTelegramUpdate(update);
+        } catch (handlerErr: unknown) {
+          const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
+          console.error(`[Telegram Webhook] ${updateType === "callback_query" ? "Callback handler" : "Update handler"} failed:`, msg);
+        } finally {
+          console.info(JSON.stringify({
+            metric: "telegram_update_handler_ms",
+            duration_ms: Math.round(performance.now() - workStartedAt),
+            operation: opLabel,
+          }));
+        }
+      });
+    };
 
     const messageType = update.message
       ? "message"
@@ -115,32 +144,14 @@ export async function POST(req: NextRequest) {
       ? "callback_query"
       : Object.keys(update).find((k) => k !== "update_id") || "other";
     const operation = operationLabel(update, messageType);
-    // Start the visible spinner immediately, before the update handler is
-    // scheduled with `after()` for slower Fayda/PDF/database work.
-    const loadingPromise = startTelegramLoading(update);
-
     if (update.callback_query?.id) {
+      scheduleHandleUpdate("callback_query", "callback_query");
       const ack: Record<string, unknown> = {
         method: "answerCallbackQuery",
         callback_query_id: update.callback_query.id,
       };
       const text = callbackAckText(update.callback_query.data);
       if (text) ack.text = text;
-
-      after(async () => {
-        const workStartedAt = performance.now();
-        const stopLoading = await loadingPromise;
-        await handleTelegramUpdate(update, stopLoading).catch((handlerErr: unknown) => {
-          const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
-          console.error("[Telegram Webhook] Callback handler failed:", msg);
-        }).finally(() => {
-          console.info(JSON.stringify({
-            metric: "telegram_update_handler_ms",
-            duration_ms: Math.round(performance.now() - workStartedAt),
-            operation: "callback_query",
-          }));
-        });
-      });
 
       console.info(JSON.stringify({
         metric: "telegram_callback_ack_response_ms",
@@ -150,20 +161,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(ack);
     }
 
-    after(async () => {
-      const workStartedAt = performance.now();
-      const stopLoading = await loadingPromise;
-      await handleTelegramUpdate(update, stopLoading).catch((handlerErr: unknown) => {
-        const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
-        console.error("[Telegram Webhook] Update handler failed:", msg);
-      }).finally(() => {
-        console.info(JSON.stringify({
-          metric: "telegram_update_handler_ms",
-          duration_ms: Math.round(performance.now() - workStartedAt),
-          operation,
-        }));
-      });
-    });
+    scheduleHandleUpdate(operation, messageType);
 
     const response = NextResponse.json({ ok: true });
     console.info(JSON.stringify({

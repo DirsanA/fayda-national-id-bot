@@ -41,17 +41,71 @@ export async function saveTelegramSession(session: UserSession): Promise<void> {
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
   const collection = await getSessionsCollection();
-  await collection.updateOne(
-    { telegramUserId: session.userId },
+  const filter = {
+    telegramUserId: session.userId,
+    $or: [
+      { "session.updatedAt": { $lte: session.updatedAt } },
+      { "session.updatedAt": { $exists: false } },
+    ],
+  };
+  const update = {
+    $set: {
+      session,
+      updatedAt: now,
+      expiresAt,
+    },
+    $setOnInsert: { telegramUserId: session.userId },
+  };
+  try {
+    await collection.updateOne(filter, update, { upsert: true });
+  } catch (error: any) {
+    if (error?.code !== 11000) throw error;
+    await collection.updateOne(filter, { $set: update.$set }, { upsert: false });
+  }
+}
+
+export async function releaseTelegramPdfSession(
+  userId: number,
+  chatId: number,
+  jobId: string
+): Promise<boolean> {
+  const nowMs = Date.now();
+  const now = new Date(nowMs);
+  const expiresAt = new Date(nowMs + SESSION_TTL_MS);
+  const collection = await getSessionsCollection();
+  const res = await collection.updateOne(
+    {
+      telegramUserId: userId,
+      "session.state": "PROCESSING_PDF",
+      "session.chatId": chatId,
+      $or: [
+        { "session.activePdfJobId": jobId },
+        { "session.activePdfJobId": { $exists: false } },
+        { "session.activePdfJobId": null },
+        { "session.activePdfJobId": "" },
+      ],
+    },
     {
       $set: {
-        session,
+        "session.state": "IDLE",
+        "session.updatedAt": nowMs,
         updatedAt: now,
         expiresAt,
       },
-      $setOnInsert: { telegramUserId: session.userId },
-    },
-    { upsert: true }
+      $unset: {
+        "session.fanNumber": "",
+        "session.faydaSession": "",
+        "session.phone": "",
+        "session.activeRequestId": "",
+        "session.activePdfJobId": "",
+        "session.pdfAttemptId": "",
+        "session.setupFlow": "",
+        "session.pendingVerifiedIdData": "",
+        "session.pendingDemoCard": "",
+        "session.editingDemoField": "",
+      },
+    }
   );
+  return res.modifiedCount === 1;
 }
 

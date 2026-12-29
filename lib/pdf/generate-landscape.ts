@@ -1,4 +1,6 @@
 import { PDFDocument } from "pdf-lib";
+import { formatGregorianDate } from "@/lib/date-utils";
+export { formatGregorianDate };
 import {
   buildGeneratedQrPayload,
   generateQrCodeDataUrl,
@@ -231,37 +233,6 @@ function drawCode128Barcode(
     }
     currX += barW;
   });
-}
-
-export function formatGregorianDate(dateStr: string): string {
-  if (!dateStr) return "";
-  if (/[a-zA-Z]/.test(dateStr)) return dateStr;
-
-  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-  // Pattern DD/MM/YYYY
-  const dmy = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  if (dmy) {
-    const day = dmy[1].padStart(2, "0");
-    const monthIdx = parseInt(dmy[2], 10) - 1;
-    const year = dmy[3];
-    if (monthIdx >= 0 && monthIdx < 12) {
-      return `${day}/${MONTHS[monthIdx]}/${year}`;
-    }
-  }
-
-  // Pattern YYYY/MM/DD
-  const ymd = dateStr.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
-  if (ymd) {
-    const year = ymd[1];
-    const monthIdx = parseInt(ymd[2], 10) - 1;
-    const day = ymd[3].padStart(2, "0");
-    if (monthIdx >= 0 && monthIdx < 12) {
-      return `${year}/${MONTHS[monthIdx]}/${day}`;
-    }
-  }
-
-  return dateStr;
 }
 
 export async function renderFrontCardToCanvas(data: EthiopianIdData): Promise<HTMLCanvasElement> {

@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test:worker": "npm --prefix pdf-worker run build && node scripts/test-pdf-worker.mjs",
+    "test:worker:isolated": "npm --prefix pdf-worker run build && node scripts/test-pdf-worker.mjs --isolated"
   },
   "dependencies": {
     "@napi-rs/canvas": "^0.1.100",
