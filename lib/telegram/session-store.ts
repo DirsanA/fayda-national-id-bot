@@ -216,11 +216,20 @@ function queuePersistentSession(session: UserSession) {
   const next = previous
     .catch(() => undefined)
     .then(() => saveTelegramSession(snapshot))
-    .catch(() => undefined);
+    .catch((err) => {
+      console.warn(`[Session] Failed to persist session for user ${snapshot.userId}:`, err);
+    });
   persistenceQueue.set(snapshot.userId, next);
   void next.finally(() => {
     if (persistenceQueue.get(snapshot.userId) === next) persistenceQueue.delete(snapshot.userId);
   });
+}
+
+export async function flushSessionPersistence(userId: number): Promise<void> {
+  const pending = persistenceQueue.get(userId);
+  if (pending) {
+    await pending;
+  }
 }
 
 export async function hydrateSession(userId: number, chatId: number): Promise<UserSession> {

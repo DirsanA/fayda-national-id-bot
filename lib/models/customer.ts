@@ -236,17 +236,21 @@ export async function getAuthoritativeBalanceSummary(telegramUserId: number): Pr
  * Uses bounded LRU-style eviction, 30s TTL, and single-flight deduplication.
  */
 export async function getCustomerPreferences(
-  telegramUserId: number
+  telegramUserId: number,
+  options?: { fresh?: boolean }
 ): Promise<CustomerPreferences> {
-  const now = Date.now();
-  const cached = preferenceCache.get(telegramUserId);
-  if (cached && now < cached.expires) {
-    return cached.value;
-  }
-  if (cached) preferenceCache.delete(telegramUserId);
+  const fresh = options?.fresh === true;
+  if (!fresh) {
+    const now = Date.now();
+    const cached = preferenceCache.get(telegramUserId);
+    if (cached && now < cached.expires) {
+      return cached.value;
+    }
+    if (cached) preferenceCache.delete(telegramUserId);
 
-  const inflight = inFlightPreferences.get(telegramUserId);
-  if (inflight) return inflight;
+    const inflight = inFlightPreferences.get(telegramUserId);
+    if (inflight) return inflight;
+  }
 
   const promise = (async () => {
     try {
@@ -266,10 +270,10 @@ export async function getCustomerPreferences(
       });
       return value;
     } finally {
-      inFlightPreferences.delete(telegramUserId);
+      if (!fresh) inFlightPreferences.delete(telegramUserId);
     }
   })();
-  inFlightPreferences.set(telegramUserId, promise);
+  if (!fresh) inFlightPreferences.set(telegramUserId, promise);
   return promise;
 }
 
@@ -522,17 +526,21 @@ export async function deleteCustomer(
 export async function updateCustomerCardTemplate(
   telegramUserId: number,
   cardTemplate: "template1" | "template2" | "template3" | "template4" | "template5" | "template6"
-): Promise<void> {
+): Promise<boolean> {
   invalidateCustomerCache(telegramUserId);
   const col = await getCustomersCollection();
   const now = new Date();
   try {
-    await col.updateOne(
+    const result = await col.updateOne(
       { telegramUserId },
       {
         $set: { cardTemplate, updatedAt: now },
       }
     );
+    if (result.matchedCount === 0) {
+      console.warn(`[Customer] updateCustomerCardTemplate matched no customer for telegramUserId=${telegramUserId}`);
+    }
+    return result.matchedCount > 0;
   } finally {
     invalidateCustomerCache(telegramUserId);
   }
@@ -541,14 +549,18 @@ export async function updateCustomerCardTemplate(
 export async function updateCustomerPhotoStyle(
   telegramUserId: number,
   photoStyle: CardPhotoStyle
-): Promise<void> {
+): Promise<boolean> {
   invalidateCustomerCache(telegramUserId);
   const col = await getCustomersCollection();
   try {
-    await col.updateOne(
+    const result = await col.updateOne(
       { telegramUserId },
       { $set: { photoStyle, updatedAt: new Date() } }
     );
+    if (result.matchedCount === 0) {
+      console.warn(`[Customer] updateCustomerPhotoStyle matched no customer for telegramUserId=${telegramUserId}`);
+    }
+    return result.matchedCount > 0;
   } finally {
     invalidateCustomerCache(telegramUserId);
   }

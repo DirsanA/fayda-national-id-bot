@@ -341,7 +341,7 @@ function drawBundledBoldText(
 }
 
 const T56_FRONT_LAYOUT: Record<
-  "template5" | "template6",
+  "template4" | "template5",
   {
     textX: number;
     maxTextW: number;
@@ -356,7 +356,7 @@ const T56_FRONT_LAYOUT: Record<
     fanBoxH: number;
   }
 > = {
-  template5: {
+  template4: {
     textX: 405,
     maxTextW: 375,
     nameAmhY: 204,
@@ -369,7 +369,7 @@ const T56_FRONT_LAYOUT: Record<
     fanBoxW: 280,
     fanBoxH: 102,
   },
-  template6: {
+  template5: {
     textX: 405,
     maxTextW: 375,
     nameAmhY: 204,
@@ -826,39 +826,59 @@ function isolateSubjectClean(srcCanvas: any) {
   return srcCanvas;
 }
 
-export type CardTemplateId = "template1" | "template2" | "template3" | "template4" | "template5" | "template6";
+type ActiveCardTemplateId = "template1" | "template2" | "template3" | "template4" | "template5";
 
+export type CardTemplateId = ActiveCardTemplateId | "template6";
+
+// Maps each of the 5 user-facing templates directly to the artwork shown in
+// public/assets/template1.webp .. template5.webp.
 const TEMPLATE_CONFIG: Record<CardTemplateId, { front: string; back: string }> = {
   template1: {
+    // Classic boxed portrait layout (matches template1.webp)
     front: "card-front-template.png",
     back: "card-back-template.png",
   },
-  // Legacy database records may still contain template2. It is retired and
-  // intentionally falls back to the standard assets instead of front2.png.
   template2: {
-    front: "card-front-template.png",
-    back: "card-back-template.png",
-  },
-  template3: {
-    // front3.png has an open photo area (no opaque slot fill) so that the
-    // transparent portrait produced by isolateSubjectClean shows through cleanly.
+    // Open wavy guilloché background with clean portrait cutout (matches template2.webp)
     front: "image.png",
     back: "card-back-template.png",
   },
-  template4: {
-
+  template3: {
+    // Wavy guilloché background with soft white oval glow (matches template3.webp)
     front: "front4.png",
     back: "card-back-template.png",
   },
-  template5: {
+  template4: {
+    // Pastel yellow-green front with soft oval glow and gold back2 (matches template4.webp)
     front: "front5.png",
     back: "back2.png",
   },
+  template5: {
+    // High-contrast dark wavy front and dark olive back6 (matches template5.webp)
+    front: "front6.png",
+    back: "back6.png",
+  },
+  // Legacy database records may still contain template6; map it to the same
+  // front6/back6 artwork now exposed as Template 5.
   template6: {
     front: "front6.png",
     back: "back6.png",
   },
 };
+
+function normalizeTemplateId(templateId: CardTemplateId = "template1"): ActiveCardTemplateId {
+  if (templateId === "template6") return "template5";
+  if (
+    templateId === "template1" ||
+    templateId === "template2" ||
+    templateId === "template3" ||
+    templateId === "template4" ||
+    templateId === "template5"
+  ) {
+    return templateId;
+  }
+  return "template1";
+}
 
 const templateImageCache = new Map<string, Promise<any>>();
 const localImageCache = new Map<string, Promise<any>>();
@@ -877,12 +897,13 @@ function loadTemplateImageCached(templatePath: string): Promise<any> {
 }
 
 async function getFrontTemplateImage(templateId: CardTemplateId = "template1"): Promise<any> {
-  const effectiveId: CardTemplateId = TEMPLATE_CONFIG[templateId] ? templateId : "template1";
+  const effectiveId = normalizeTemplateId(templateId);
   const cfg = TEMPLATE_CONFIG[effectiveId];
   const templatePath = resolvePublicAssetPath("assets", cfg.front);
   if (fs.existsSync(templatePath)) {
     return loadTemplateImageCached(templatePath);
   }
+  console.warn(`[CardRenderer] Missing front template asset "${cfg.front}" for ${effectiveId}; checked ${templatePath}`);
   if (effectiveId !== "template1") {
     return getFrontTemplateImage("template1");
   }
@@ -890,12 +911,13 @@ async function getFrontTemplateImage(templateId: CardTemplateId = "template1"): 
 }
 
 async function getBackTemplateImage(templateId: CardTemplateId = "template1"): Promise<any> {
-  const effectiveId: CardTemplateId = TEMPLATE_CONFIG[templateId] ? templateId : "template1";
+  const effectiveId = normalizeTemplateId(templateId);
   const cfg = TEMPLATE_CONFIG[effectiveId];
   const templatePath = resolvePublicAssetPath("assets", cfg.back);
   if (fs.existsSync(templatePath)) {
     return loadTemplateImageCached(templatePath);
   }
+  console.warn(`[CardRenderer] Missing back template asset "${cfg.back}" for ${effectiveId}; checked ${templatePath}`);
   if (effectiveId !== "template1") {
     return getBackTemplateImage("template1");
   }
@@ -904,7 +926,7 @@ async function getBackTemplateImage(templateId: CardTemplateId = "template1"): P
 
 // Background prewarm to guarantee instant 0ms disk latency on any template
 export function prewarmTemplates() {
-  const ids: CardTemplateId[] = ["template1", "template3", "template4", "template5", "template6"];
+  const ids: ActiveCardTemplateId[] = ["template1", "template2", "template3", "template4", "template5"];
   for (const id of ids) {
     getFrontTemplateImage(id).catch(() => { });
     getBackTemplateImage(id).catch(() => { });
@@ -994,9 +1016,7 @@ export async function renderFrontCardCanvas(
   photoStyle: BotPhotoStyle = "bw",
   requestedTemplateId: CardTemplateId = "template1"
 ): Promise<any> {
-  // Keep rendering safe for the reordered Template 2 preview. Existing
-  // records also remain valid by using the standard renderer assets.
-  const templateId: CardTemplateId = requestedTemplateId === "template2" ? "template1" : requestedTemplateId;
+  const templateId = normalizeTemplateId(requestedTemplateId);
   const canvas = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
   const ctx = canvas.getContext("2d");
   ctx.imageSmoothingEnabled = true;
@@ -1012,8 +1032,8 @@ export async function renderFrontCardCanvas(
   if (data.photoUrl) {
     const rawPhotoImg = await loadServerImage(data.photoUrl);
     if (rawPhotoImg) {
-      // 1. Perform background removal for template2 (Modern Blue), template3 (Minimal), and template4.
-      // Classic Standard (template1) keeps the original portrait photo as completed.
+      // Perform background removal for templates 2-5.
+      // Classic boxed layout (template1) keeps the original portrait photo.
       let photoSource = rawPhotoImg;
       if (templateId !== "template1") {
         const cleanPhotoCanvas = createCanvas(rawPhotoImg.width, rawPhotoImg.height);
@@ -1038,7 +1058,7 @@ export async function renderFrontCardCanvas(
         ctx.clip();
         ctx.drawImage(photoDrawable, photoX, photoY, photoW, photoH);
         ctx.restore();
-      } else if (templateId === "template5" || templateId === "template6") {
+      } else if (templateId === "template4" || templateId === "template5") {
         const targetW = 282;
         const targetH = 354;
         const photoX = 72;
@@ -1049,7 +1069,7 @@ export async function renderFrontCardCanvas(
         let srcY = 0;
         let srcW = photoDrawable.width;
         let srcH = photoDrawable.height;
-        if (templateId === "template6") {
+        if (templateId === "template5") {
           let probeW = photoDrawable.width;
           let probeH = photoDrawable.height;
           let pd: Uint8ClampedArray;
@@ -1088,7 +1108,7 @@ export async function renderFrontCardCanvas(
         const aspect = srcW / srcH;
         let drawW: number;
         let drawH: number;
-        if (templateId === "template6") {
+        if (templateId === "template5") {
           drawW = targetW;
           drawH = targetW / aspect;
           if (drawH > targetH) {
@@ -1111,8 +1131,8 @@ export async function renderFrontCardCanvas(
         }
 
         ctx.drawImage(pCanvas, photoX, photoY);
-      } else if (templateId === "template3") {
-        // Minimal: Classic Standard card layout with Modern Blue transparent subject rendering.
+      } else if (templateId === "template2") {
+        // Template 2 (image.png): Open wavy layout with transparent subject cutout.
         const targetW = 302;
         const targetH = 430;
         const photoX = 73;
@@ -1135,8 +1155,8 @@ export async function renderFrontCardCanvas(
         pCtx.drawImage(photoDrawable, offX, offY, drawW, drawH);
 
         ctx.drawImage(pCanvas, photoX, photoY);
-      } else if (templateId === "template4") {
-        // Template 4: Decreased photo size with preserved natural aspect ratio so portrait does not look stretched/tall
+      } else if (templateId === "template3") {
+        // Template 3 (front4.png): Soft white oval glow with preserved natural aspect ratio.
         const targetW = 265;
         const targetH = 340;
         const photoX = 85;
@@ -1166,9 +1186,8 @@ export async function renderFrontCardCanvas(
   // 3. Demographic text - Sharp, high-contrast black font (regular weight)
   const dobGregFormatted = formatGregorianDate(data.dateOfBirthGreg);
   const expiryGregFormatted = formatGregorianDate(data.dateOfExpiryGreg);
-  const textColor = "#000000";
 
-  if (templateId === "template1" || templateId === "template3" || templateId === "template4") {
+  if (templateId === "template1" || templateId === "template2" || templateId === "template3") {
     ctx.fillStyle = "#020617";
     ctx.textAlign = "left";
     ctx.font = `bold ${FRONT_TEXT_SIZES.nameAmharic}px NotoSansEthiopic, Arial, sans-serif`;
@@ -1197,70 +1216,17 @@ export async function renderFrontCardCanvas(
     ctx.fillText(data.fanNumber, barcodeBoxX + barcodeBoxW / 2, barcodeBoxY + 26);
     ctx.textAlign = "left";
     drawCode128Barcode(ctx, data.fanNumber, barcodeBoxX + 10, barcodeBoxY + 34, barcodeBoxW - 20, 52);
-  } else if ((templateId as string) === "template2") {
-    // 1. PERFECT LINE-BY-LINE ALIGNMENT & SPACING (FRONT):
-    // Strict vertical grid line matching preprinted labels at x = 398
-    const textX = 398;
-    ctx.fillStyle = textColor;
-    ctx.textAlign = "left";
-
-    // Full Name
-    ctx.font = `bold ${FRONT_TEXT_SIZES.nameAmharic}px NotoSansEthiopic, Arial, sans-serif`;
-    ctx.fillText(data.fullNameAmharic, textX, 210);
-
-    ctx.font = `bold ${FRONT_TEXT_SIZES.nameEnglish}px Arial, sans-serif`;
-    ctx.fillText(data.fullNameEnglish, textX, 238);
-
-    // Date of Birth
-    ctx.font = `bold ${FRONT_TEXT_SIZES.dateOfBirth}px NotoSansEthiopic, Arial, sans-serif`;
-    ctx.fillText(`${data.dateOfBirthEth} | ${dobGregFormatted}`, textX, 320);
-
-    // Sex (Label at y ≈ 352, value at y = 388)
-    ctx.font = `bold ${FRONT_TEXT_SIZES.sex}px NotoSansEthiopic, Arial, sans-serif`;
-    ctx.fillText(`${data.sexAmharic} | ${data.sexEnglish}`, textX, 388);
-
-    // SPACING: Increased vertical Y-offset between "ጾታ | Sex / ወንድ | Male" (y=388)
-    // and "የሚያበቃበት ቀን | Date of Expiry" (Label at y ≈ 418, value at y = 452).
-    // Provides 18-20px of clear vertical separation.
-    ctx.font = `bold ${FRONT_TEXT_SIZES.dateOfExpiry}px NotoSansEthiopic, Arial, sans-serif`;
-    ctx.fillText(`${data.dateOfExpiryEth} | ${expiryGregFormatted}`, textX, 452);
-
-    // BARCODE: Reduce the "FAN" barcode box horizontally by 10% (270 -> 244px)
-    // to prevent collision with "ካርታ / ቁጥር / FAN" label (ends at ~435), aligned bottom-center.
-    const fanBoxW = 244;
-    const fanBoxH = 96;
-    const fanBoxX = 460;
-    const fanBoxY = 502;
-
-    ctx.fillStyle = "#FFFFFF";
-    ctx.shadowColor = "rgba(0, 0, 0, 0.05)";
-    ctx.shadowBlur = 4;
-    drawRoundedRect(ctx, fanBoxX, fanBoxY, fanBoxW, fanBoxH, 10);
-    ctx.fill();
-    ctx.shadowColor = "transparent";
-
-    ctx.strokeStyle = "#E2E8F0";
-    ctx.lineWidth = 1;
-    drawRoundedRect(ctx, fanBoxX, fanBoxY, fanBoxW, fanBoxH, 10);
-    ctx.stroke();
-
-    ctx.fillStyle = textColor;
-    ctx.font = "20px monospace";
-    ctx.textAlign = "center";
-    ctx.fillText(data.fanNumber, fanBoxX + fanBoxW / 2, fanBoxY + 26);
-    ctx.textAlign = "left";
-    drawCode128Barcode(ctx, data.fanNumber, fanBoxX + 12, fanBoxY + 32, fanBoxW - 24, 54);
-  } else if (templateId === "template5" || templateId === "template6") {
+  } else if (templateId === "template4" || templateId === "template5") {
     const layout = T56_FRONT_LAYOUT[templateId];
     const inkColor = "#020617";
-    const isT6 = templateId === "template6";
+    const isT5 = templateId === "template5";
     const dobText = formatPipePair(data.dateOfBirthEth, dobGregFormatted);
     const sexText = formatPipePair(data.sexAmharic, data.sexEnglish);
     const expiryText = formatPipePair(data.dateOfExpiryEth, expiryGregFormatted);
-    const fanFormatted = isT6 ? formatFanGroupsOf4(data.fanNumber) : data.fanNumber;
+    const fanFormatted = isT5 ? formatFanGroupsOf4(data.fanNumber) : data.fanNumber;
 
-    if (isT6) {
-      // Template 6: bundled ArimoBold + NotoSansEthiopicBold ONLY (zero fake stroke, auto-shrink)
+    if (isT5) {
+      // Template 5 (front6.png): bundled ArimoBold + NotoSansEthiopicBold ONLY (zero fake stroke, auto-shrink)
       drawBundledBoldText(ctx, data.fullNameAmharic, layout.textX, layout.nameAmhY, FRONT_TEXT_SIZES.nameAmharic, {
         color: inkColor,
         maxWidth: layout.maxTextW,
@@ -1341,7 +1307,7 @@ export async function renderFrontCardCanvas(
 
   // 4. Ghost photo - clean, sharp transparent portrait proportioned to match Reference 2
   if (photoDrawable) {
-    if (templateId === "template1" || templateId === "template3" || templateId === "template4") {
+    if (templateId === "template1" || templateId === "template2" || templateId === "template3") {
       ctx.save();
       ctx.globalAlpha = 0.75;
       drawRoundedRect(ctx, 830, 460, 113, 134, 8);
@@ -1349,11 +1315,10 @@ export async function renderFrontCardCanvas(
       ctx.drawImage(photoDrawable, 830, 460, 113, 134);
       ctx.restore();
     } else {
-      const isT2 = (templateId as string) === "template2";
-      const miniW = isT2 ? 116 : 115;
-      const miniH = isT2 ? 150 : 135;
-      const miniX = isT2 ? 792 : 830;
-      const miniY = isT2 ? 445 : 460;
+      const miniW = 115;
+      const miniH = 135;
+      const miniX = 830;
+      const miniY = 460;
       const miniCanvas = createCanvas(miniW, miniH);
       const mCtx = miniCanvas.getContext("2d");
       mCtx.imageSmoothingEnabled = true;
@@ -1368,26 +1333,26 @@ export async function renderFrontCardCanvas(
       mCtx.drawImage(photoDrawable, (miniW - drawW) / 2, (miniH - drawH) / 2, drawW, drawH);
 
       ctx.save();
-      ctx.globalAlpha = isT2 ? 0.88 : 0.82;
+      ctx.globalAlpha = 0.82;
       ctx.drawImage(miniCanvas, miniX, miniY);
       ctx.restore();
     }
   }
 
   // 5. Vertical issue date on left margin
-  if (templateId === "template5" || templateId === "template6") {
-    const isT6 = templateId === "template6";
+  if (templateId === "template4" || templateId === "template5") {
+    const isT5 = templateId === "template5";
     const issueSize = 21;
     const issueEth = (data.dateOfIssueEth || "").trim();
     const issueGreg = (formatGregorianDate(data.dateOfIssueGreg) || "").trim();
-    const issueLabelColor = isT6 ? "#3B2F1E" : "#B87A1E";
+    const issueLabelColor = isT5 ? "#3B2F1E" : "#B87A1E";
     ctx.save();
-    ctx.translate(isT6 ? 31 : 28, 602);
+    ctx.translate(isT5 ? 31 : 28, 602);
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = "left";
 
     let cursorX = 0;
-    if (isT6) {
+    if (isT5) {
       if (issueEth) {
         cursorX +=
           drawBundledBoldText(ctx, "የተሰጠበት ቀን:", cursorX, 0, issueSize, {
@@ -1464,8 +1429,9 @@ export async function renderFrontCardBuffer(
 
 export async function renderBackCardCanvas(
   data: EthiopianIdData,
-  templateId: CardTemplateId = "template1"
+  requestedTemplateId: CardTemplateId = "template1"
 ): Promise<any> {
+  const templateId = normalizeTemplateId(requestedTemplateId);
   const canvas = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
   const ctx = canvas.getContext("2d");
   ctx.imageSmoothingEnabled = true;
@@ -1487,7 +1453,7 @@ export async function renderBackCardCanvas(
     throw new Error("Failed to generate or load the replacement QR code.");
   }
 
-  if (templateId === "template1" || templateId === "template3" || templateId === "template4") {
+  if (templateId === "template1" || templateId === "template2" || templateId === "template3") {
     ctx.fillStyle = "#020617";
     ctx.textAlign = "left";
     const backTextMaxWidth = 390;
@@ -1514,18 +1480,18 @@ export async function renderBackCardCanvas(
     if (qrImg) {
       ctx.drawImage(qrImg, 462, 47, 490, 490);
     }
-  } else if (templateId === "template5" || templateId === "template6") {
+  } else if (templateId === "template4" || templateId === "template5") {
     // 2. PERFECT LINE-BY-LINE ALIGNMENT & SPACING (BACK):
     // Single vertical grid line at x = 60
     const backTextX = 60;
-    const isT56 = templateId === "template5" || templateId === "template6";
-    const backInk = isT56 ? "#020617" : textColor;
+    const isT45 = templateId === "template4" || templateId === "template5";
+    const backInk = isT45 ? "#020617" : textColor;
     const backTextMaxWidth = 360;
     ctx.fillStyle = backInk;
     ctx.textAlign = "left";
 
-    if (isT56) {
-      // Crisp, bold, balanced typography for Templates 5 & 6.
+    if (isT45) {
+      // Crisp, bold, balanced typography for Templates 4 & 5 (back2.png / back6.png).
       drawSmartBoldText(ctx, data.phoneNumber, backTextX, 84, 24, { color: backInk, maxWidth: backTextMaxWidth });
 
       drawSmartBoldText(ctx, "(በተገለጠው መሰረት / Self Declared)", backTextX, 147, 14.5, {
@@ -1569,7 +1535,7 @@ export async function renderBackCardCanvas(
     const finBoxH = 51;
 
     ctx.save();
-    ctx.font = isT56 ? "bold 24px Arial, monospace" : "22px Arial, monospace";
+    ctx.font = isT45 ? "bold 24px Arial, monospace" : "22px Arial, monospace";
     ctx.fillStyle = backInk;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";

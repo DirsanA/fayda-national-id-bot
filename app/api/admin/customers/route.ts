@@ -221,10 +221,10 @@ export async function POST(req: NextRequest) {
         ? String(body.apiKey).trim() || undefined
         : undefined;
 
-    const validTemplates = ["template1", "template2", "template3"];
+    const validTemplates = ["template1", "template2", "template3", "template4", "template5"];
     const cleanCardTemplate =
       body.cardTemplate && validTemplates.includes(String(body.cardTemplate))
-        ? (body.cardTemplate as "template1" | "template2" | "template3")
+        ? (body.cardTemplate as "template1" | "template2" | "template3" | "template4" | "template5")
         : undefined;
 
     // Acquire lock to guarantee concurrency safety and prevent exceeding balance pool

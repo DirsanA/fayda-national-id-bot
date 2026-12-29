@@ -43,6 +43,7 @@ import {
   getSession,
   hydrateSession,
   updateSession,
+  flushSessionPersistence,
   clearSessionData,
   checkRateLimit,
   acquireUserLock,
@@ -472,10 +473,11 @@ async function handlePdfExtractionUpload(
       return;
     }
 
-    const prefs = await getCustomerPreferences(userId).catch(() => ({ cardTemplate: undefined, photoStyle: undefined }));
+    const session = getSession(userId, chatId);
+    const prefs = await getCustomerPreferences(userId, { fresh: true }).catch(() => ({ cardTemplate: undefined, photoStyle: undefined }));
     const workerOptions: PdfWorkerJobOptions = {
-      templateId: (prefs.cardTemplate || getSession(userId, chatId).cardTemplate || "template1") as PdfWorkerJobOptions["templateId"],
-      photoStyle: (prefs.photoStyle || getSession(userId, chatId).photoStyle || "color") as PdfWorkerJobOptions["photoStyle"],
+      templateId: (session.cardTemplate || prefs.cardTemplate || "template1") as PdfWorkerJobOptions["templateId"],
+      photoStyle: (session.photoStyle || prefs.photoStyle || "color") as PdfWorkerJobOptions["photoStyle"],
     };
     const token = getBotToken();
     const downloadStartedAt = performance.now();
@@ -679,9 +681,9 @@ async function renderAndSendTemplateCardFromPdf(
     const customerRecord = await findCustomerByTelegramId(userId).catch(() => null);
     const session = getSession(userId, chatId);
     const selectedTemplate: CardTemplateId =
-      customerRecord?.cardTemplate || session.cardTemplate || "template1";
+      session.cardTemplate || customerRecord?.cardTemplate || "template1";
     const selectedPhotoStyle: BotPhotoStyle =
-      customerRecord?.photoStyle || session.photoStyle || "color";
+      session.photoStyle || customerRecord?.photoStyle || "color";
 
     const media = getPendingDemoMedia(userId);
     const fullData: DemoCardData = {
@@ -852,7 +854,7 @@ async function sendTemplatePreviewSelection(
           const refreshedResult = await sendTelegramPhotoFileId(
             chatId,
             refreshedEntry.fileId,
-            `Template: ${i + 1}`
+            `Template: ${templateNumber}`
           );
           if (refreshedResult?.ok) continue;
         }
@@ -932,8 +934,18 @@ async function renderAndDeliverVerifiedCard(
   options?: { skipStatusMessage?: boolean }
 ): Promise<void> {
   const session = getSession(userId, chatId);
-  const selectedTemplate: CardTemplateId = session.cardTemplate || "template1";
-  const selectedPhotoStyle: BotPhotoStyle = session.photoStyle || "color";
+  let selectedTemplate: CardTemplateId | undefined = session.cardTemplate;
+  let selectedPhotoStyle: BotPhotoStyle | undefined = session.photoStyle;
+  if (!selectedTemplate || !selectedPhotoStyle) {
+    const prefs = await getCustomerPreferences(userId, { fresh: true }).catch(() => ({
+      cardTemplate: undefined,
+      photoStyle: undefined,
+    }));
+    selectedTemplate = selectedTemplate || prefs.cardTemplate;
+    selectedPhotoStyle = selectedPhotoStyle || prefs.photoStyle;
+  }
+  const effectiveTemplate: CardTemplateId = selectedTemplate || "template1";
+  const effectivePhotoStyle: BotPhotoStyle = selectedPhotoStyle || "color";
   const isStillActive = () => {
     if (!generationId) return true;
     const latest = getSession(userId, chatId);
@@ -955,17 +967,17 @@ async function renderAndDeliverVerifiedCard(
     } else {
       await updateActiveTelegramLoading(
         chatId,
-        `✅ Template ${selectedTemplate.replace("template", "")} and ${selectedPhotoStyle === "bw" ? "Dark" : "Color"} selected. Generating your card...`,
+        `✅ Template ${effectiveTemplate.replace("template", "")} and ${effectivePhotoStyle === "bw" ? "Dark" : "Color"} selected. Generating your card...`,
         { action: actionType, parseMode: "Markdown" }
       );
     }
 
     const { renderCombinedCardBuffer } = await import("@/lib/telegram/card-renderer");
     const renderStartedAt = performance.now();
-    const combinedBuf = await renderCombinedCardBuffer(idData, selectedPhotoStyle, selectedTemplate);
+    const combinedBuf = await renderCombinedCardBuffer(idData, effectivePhotoStyle, effectiveTemplate);
     logPerf("card_render_ms", performance.now() - renderStartedAt, true, {
-      template_id: selectedTemplate,
-      photo_style: selectedPhotoStyle,
+      template_id: effectiveTemplate,
+      photo_style: effectivePhotoStyle,
       bytes: combinedBuf.length,
     });
     if (!isStillActive()) {
@@ -1761,16 +1773,21 @@ async function handleTelegramUpdateInner(update: any) {
         const setupFlow = activeSession.setupFlow;
         const styleLabel = chosen === "bw" ? "Dark" : "Color";
         const templateLabel = (activeSession.cardTemplate || "template1").replace("template", "Template ");
-        const persistStyle = updateCustomerPhotoStyle(cbUserId, chosen).catch(() => null);
+        const persistStyle = updateCustomerPhotoStyle(cbUserId, chosen).catch((err) => {
+          console.warn(`[Telegram] Failed to persist photoStyle=${chosen} for user ${cbUserId}:`, err);
+          return false;
+        });
         updateSession(cbUserId, {
           photoStyle: chosen,
           state: setupFlow === "print" ? "WAITING_FOR_FAN" : setupFlow === "pdf" ? "WAITING_FOR_PDF" : activeSession.state,
         });
+        const flushStyleSession = flushSessionPersistence(cbUserId);
 
         if (setupFlow === "print" && activeSession.pendingVerifiedIdData) {
-          await persistStyle;
+          await Promise.all([persistStyle, flushStyleSession]);
           const genId = `gen-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
           updateSession(cbUserId, { state: "GENERATING_CARD", setupFlow: "print", activeRequestId: genId });
+          await flushSessionPersistence(cbUserId);
           await renderAndDeliverVerifiedCard(cbUserId, cbChatId, activeSession.pendingVerifiedIdData, genId);
           return;
         }
@@ -1778,6 +1795,7 @@ async function handleTelegramUpdateInner(update: any) {
         if (setupFlow === "print") {
           await Promise.all([
             persistStyle,
+            flushStyleSession,
             sendTelegramPlainMessage(
               cbChatId,
               `✅ You selected ${templateLabel} and ${styleLabel}.\n\nEnter your 16-digit Fayda FAN number.`,
@@ -1789,6 +1807,7 @@ async function handleTelegramUpdateInner(update: any) {
         if (setupFlow === "pdf") {
           await Promise.all([
             persistStyle,
+            flushStyleSession,
             sendTelegramPlainMessage(
               cbChatId,
               `✅ You selected ${templateLabel} and ${styleLabel}.\n\nNow upload the PDF document.`,
@@ -1800,6 +1819,7 @@ async function handleTelegramUpdateInner(update: any) {
 
         await Promise.all([
           persistStyle,
+          flushStyleSession,
           sendTelegramMessage(
             cbChatId,
             `✅ You selected *${styleLabel}* photo style.`,
@@ -1815,7 +1835,10 @@ async function handleTelegramUpdateInner(update: any) {
       if (["template1", "template2", "template3", "template4", "template5"].includes(chosen)) {
         const activeSession = getSession(cbUserId, cbChatId);
         const setupFlow = activeSession.setupFlow;
-        const persistTemplate = updateCustomerCardTemplate(cbUserId, chosen).catch(() => null);
+        const persistTemplate = updateCustomerCardTemplate(cbUserId, chosen).catch((err) => {
+          console.warn(`[Telegram] Failed to persist cardTemplate=${chosen} for user ${cbUserId}:`, err);
+          return false;
+        });
         updateSession(cbUserId, { cardTemplate: chosen });
 
         if (setupFlow === "print" || setupFlow === "pdf") {
@@ -1823,6 +1846,7 @@ async function handleTelegramUpdateInner(update: any) {
           updateSession(cbUserId, { state: "SELECTING_PHOTO_STYLE", setupFlow });
           await Promise.all([
             persistTemplate,
+            flushSessionPersistence(cbUserId),
             updateActiveTelegramLoading(
               cbChatId,
               `✅ You selected Template ${templateNum}.\nStep 2 of 2: Choose Color or Dark.`,
@@ -1844,14 +1868,14 @@ async function handleTelegramUpdateInner(update: any) {
         }
 
         const templateNames: Record<string, string> = {
-          template1: "Template 1 (Classic Standard)",
-          template2: "Template 2",
-          template3: "Template 3 (Minimal)",
-          template4: "Template 4 (Custom Front 4)",
-          template5: "Template 5 (Custom Front 5)",
+          template1: "Template 1 (Classic Boxed)",
+          template2: "Template 2 (Clean Cutout)",
+          template3: "Template 3 (Soft Glow)",
+          template4: "Template 4 (Light Gold Back)",
+          template5: "Template 5 (High-Contrast Dark)",
         };
 
-        await persistTemplate;
+        await Promise.all([persistTemplate, flushSessionPersistence(cbUserId)]);
         if (cbChatId) {
           await sendTelegramMessage(
             cbChatId,
