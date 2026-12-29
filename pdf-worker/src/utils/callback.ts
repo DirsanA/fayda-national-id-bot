@@ -1,4 +1,57 @@
-import { sha256Hex, signPdfWorkerRequest, type PdfWorkerCallbackPayload } from "./protocol";
+import {
+  sha256Hex,
+  signPdfWorkerRequest,
+  type PdfWorkerCallbackPayload,
+  type PdfWorkerProgressStage,
+} from "./protocol";
+
+export async function sendWorkerProgress(args: {
+  callbackUrl: string;
+  sharedSecret: string;
+  jobId: string;
+  stage: PdfWorkerProgressStage;
+  signal?: AbortSignal;
+}): Promise<boolean> {
+  const { callbackUrl, sharedSecret, jobId, stage, signal } = args;
+  if (signal?.aborted) return false;
+  const payload: PdfWorkerCallbackPayload = {
+    version: "1",
+    jobId,
+    event: "progress",
+    stage,
+    ok: true,
+  };
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  const timestamp = String(Date.now());
+  const bodyHash = sha256Hex(body);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5_000);
+  timer.unref?.();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    const response = await fetch(`${callbackUrl}/api/internal/pdf-worker/callback`, {
+      method: "POST",
+      body,
+      signal: controller.signal,
+      headers: {
+        "content-type": "application/json",
+        "x-pdf-worker-version": "1",
+        "x-pdf-job-id": jobId,
+        "x-pdf-timestamp": timestamp,
+        "x-pdf-body-sha256": bodyHash,
+        "x-pdf-signature": signPdfWorkerRequest(sharedSecret, timestamp, jobId, bodyHash),
+      },
+    });
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
 
 function computeCallbackDelayMs(attempt: number, retryAfterHeader: string | null): number {
   const retryAfter = Number(retryAfterHeader);

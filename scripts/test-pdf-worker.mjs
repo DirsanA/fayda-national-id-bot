@@ -32,7 +32,7 @@ async function getFreePort() {
   });
 }
 
-function makeCallbackServer(pendingCallbacks) {
+function makeCallbackServer(pendingCallbacks, progressCallbacks) {
   return http.createServer((req, res) => {
     if (req.method !== "POST") {
       res.writeHead(404).end();
@@ -51,8 +51,13 @@ function makeCallbackServer(pendingCallbacks) {
         return;
       }
       const payload = JSON.parse(body.toString("utf8"));
-      const entry = pendingCallbacks.get(id);
-      if (entry) entry.push(payload);
+      if (payload.event === "progress") {
+        const list = progressCallbacks.get(id);
+        if (list) list.push(payload.stage);
+      } else {
+        const entry = pendingCallbacks.get(id);
+        if (entry) entry.push(payload);
+      }
       res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}');
     });
   });
@@ -110,8 +115,9 @@ async function waitFor(url, timeoutMs = 90_000) {
 
 async function runSuite({ label, workerCwd }) {
   const pendingCallbacks = new Map();
+  const progressCallbacks = new Map();
   const workerLogs = [];
-  const callbackServer = makeCallbackServer(pendingCallbacks);
+  const callbackServer = makeCallbackServer(pendingCallbacks, progressCallbacks);
   const workerPort = await getFreePort();
   await new Promise((resolve) => callbackServer.listen(0, "127.0.0.1", resolve));
   const callbackPort = callbackServer.address().port;
@@ -159,6 +165,7 @@ async function runSuite({ label, workerCwd }) {
   ) => {
     const jobId = crypto.randomUUID();
     pendingCallbacks.set(jobId, []);
+    progressCallbacks.set(jobId, []);
     const timestamp = String(Date.now());
     const bodyHash = sha256(pdfBytes);
     const response = await fetch(`http://127.0.0.1:${workerPort}/v1/jobs`, {
@@ -239,6 +246,14 @@ async function runSuite({ label, workerCwd }) {
     if (Number(digitalPayload.metrics?.ocr_pages) !== 0) {
       throw new Error(`Digital PDF unexpectedly used OCR: ${JSON.stringify(digitalPayload.metrics)}`);
     }
+    const digitalStages = progressCallbacks.get(digital.jobId) || [];
+    if (!digitalStages.includes("extracting") || !digitalStages.includes("preparing_card")) {
+      throw new Error(`Digital PDF missing expected progress stages: ${JSON.stringify(digitalStages)}`);
+    }
+    if (digitalStages.includes("ocr")) {
+      throw new Error(`Digital PDF unexpectedly emitted OCR progress stage: ${JSON.stringify(digitalStages)}`);
+    }
+    console.log(`[${label}] digital_progress_stages=${digitalStages.join(",")}`);
     console.log(`[${label}] digital_pdf_card_png_bytes=${digitalPng.length}`);
     console.log(`[${label}] digital_pdf_total_ms=${Number(digitalPayload.metrics?.total_ms || 0)}`);
 
@@ -252,6 +267,11 @@ async function runSuite({ label, workerCwd }) {
     if (!workerLogs.join("").includes("Using local pre-cached tessdata (read-only, offline)")) {
       throw new Error("OCR did not use the local read-only pre-cached tessdata.");
     }
+    const scannedStages = progressCallbacks.get(scanned.jobId) || [];
+    if (!scannedStages.includes("extracting") || !scannedStages.includes("ocr") || !scannedStages.includes("preparing_card")) {
+      throw new Error(`Scanned PDF missing expected progress stages: ${JSON.stringify(scannedStages)}`);
+    }
+    console.log(`[${label}] scanned_progress_stages=${scannedStages.join(",")}`);
     console.log(`[${label}] scanned_ocr_pages=${Number(scannedPayload.metrics.ocr_pages)}`);
     console.log(`[${label}] scanned_pdf_card_png_bytes=${scannedPng.length}`);
     console.log(`[${label}] scanned_pdf_total_ms=${Number(scannedPayload.metrics?.total_ms || 0)}`);

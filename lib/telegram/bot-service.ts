@@ -72,7 +72,10 @@ import {
   markPdfJobDispatching,
 } from "@/lib/models/pdf-job";
 import { dispatchPdfJobToWorker, isPdfWorkerEnabled } from "@/lib/pdf-worker/client";
-import type { PdfWorkerJobOptions } from "@/lib/pdf-worker/protocol";
+import {
+  PDF_WORKER_PROGRESS_MESSAGES,
+  type PdfWorkerJobOptions,
+} from "@/lib/pdf-worker/protocol";
 import { downloadTelegramDocumentToBuffer } from "@/lib/pdf-worker/download";
 import { loadTelegramSession } from "@/lib/models/telegram-session";
 import {
@@ -439,7 +442,7 @@ async function handlePdfExtractionUpload(
   updateSession(userId, { state: "PROCESSING_PDF", chatId, pdfAttemptId, activePdfJobId: undefined });
   await updateActiveTelegramLoading(
     chatId,
-    "⏳ Analyzing your PDF document... Text extraction and OCR fallback (if scanned) may take a few seconds.",
+    PDF_WORKER_PROGRESS_MESSAGES.received,
     { action: "typing" }
   );
 

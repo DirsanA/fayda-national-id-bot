@@ -15,6 +15,23 @@ export type PdfWorkerTemplateId =
 
 export type PdfWorkerPhotoStyle = "color" | "bw";
 
+export type PdfWorkerProgressStage =
+  | "received"
+  | "extracting"
+  | "ocr"
+  | "preparing_card"
+  | "sending_card"
+  | "still_processing";
+
+export const PDF_WORKER_PROGRESS_MESSAGES: Record<PdfWorkerProgressStage, string> = {
+  received: "📄 PDF received.",
+  extracting: "🔍 Extracting document text...",
+  ocr: "🖼️ Scanned document detected. Running OCR...",
+  preparing_card: "⚙️ Preparing your ID card...",
+  sending_card: "📤 Sending your completed ID card...",
+  still_processing: "⏳ Your document is still processing. Please wait...",
+};
+
 export interface PdfWorkerJobOptions {
   templateId: PdfWorkerTemplateId;
   photoStyle: PdfWorkerPhotoStyle;
@@ -23,6 +40,8 @@ export interface PdfWorkerJobOptions {
 export interface PdfWorkerCallbackPayload {
   version: string;
   jobId: string;
+  event?: "progress";
+  stage?: PdfWorkerProgressStage;
   ok: boolean;
   error?: { code: string; message: string };
   output?: {

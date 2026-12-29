@@ -10,9 +10,10 @@ import {
   verifyPdfWorkerSignature,
   type PdfWorkerCallbackPayload,
   type PdfWorkerJobOptions,
+  type PdfWorkerProgressStage,
 } from "./utils/protocol";
 import { readRequestBody, sendJson } from "./utils/http";
-import { sendWorkerCallback } from "./utils/callback";
+import { sendWorkerCallback, sendWorkerProgress } from "./utils/callback";
 
 const port = Number(process.env.PORT || 10000);
 const sharedSecret = (process.env.PDF_WORKER_SHARED_SECRET || "").trim();
@@ -72,12 +73,51 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
     const started = performance.now();
     let demoData: DemoCardData | undefined;
     let image: Buffer | undefined;
+    let progressStopped = false;
+    const progressAbort = new AbortController();
+    let progressChain: Promise<void> = Promise.resolve();
+    const emitProgress = (stage: PdfWorkerProgressStage) => {
+      if (progressStopped) return;
+      // Chain non-blocking stage updates in order so slower requests never
+      // overtake newer stages, and never stall PDF processing.
+      progressChain = progressChain
+        .then(() => {
+          if (progressStopped) return;
+          return sendWorkerProgress({
+            callbackUrl,
+            sharedSecret,
+            jobId,
+            stage,
+            signal: progressAbort.signal,
+          }).then(() => undefined);
+        })
+        .catch(() => undefined);
+    };
+    const stopProgress = async () => {
+      if (progressStopped) return;
+      progressStopped = true;
+      clearInterval(heartbeatTimer);
+      progressAbort.abort();
+      await Promise.race([
+        progressChain,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 250);
+          t.unref?.();
+        }),
+      ]);
+    };
+    const heartbeatTimer = setInterval(() => {
+      emitProgress("still_processing");
+    }, 15_000);
+    heartbeatTimer.unref?.();
+
     try {
       const [{ extractPdfDocument }, { renderExtractedCard }] = await Promise.all([
         loadExtractor(),
         loadRenderer(),
       ]);
       const extractStarted = performance.now();
+      emitProgress("extracting");
       const result = await extractPdfDocument(body, {
         fileName: "telegram-document.pdf",
         maxBytes: PDF_WORKER_MAX_BYTES,
@@ -85,11 +125,15 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
         maxOcrPages: PDF_WORKER_MAX_OCR_PAGES,
         enableOcr: true,
         enableMediaExtraction: true,
+        onProgress: (stage) => {
+          if (stage === "ocr") emitProgress("ocr");
+        },
       });
       const extractMs = Math.round(performance.now() - extractStarted);
 
       if (!result.success) {
         result.media_buffers?.photo?.fill(0);
+        await stopProgress();
         await postResult({
           version: "1",
           jobId,
@@ -108,6 +152,7 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
 
       demoData = mapExtractionToDemoCard(result);
       const renderStarted = performance.now();
+      emitProgress("preparing_card");
       image = await renderExtractedCard({
         demoData,
         templateId: options.templateId,
@@ -115,6 +160,7 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
       });
       const renderMs = Math.round(performance.now() - renderStarted);
       if (image.length > 4 * 1024 * 1024) {
+        await stopProgress();
         await postResult({
           version: "1",
           jobId,
@@ -130,6 +176,7 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
       }
 
       const mem = process.memoryUsage();
+      await stopProgress();
       await postResult({
         version: "1",
         jobId,
@@ -146,6 +193,7 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
         },
       });
     } catch (error) {
+      await stopProgress();
       await postResult({
         version: "1",
         jobId,
@@ -157,6 +205,9 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
         metrics: { total_ms: Math.round(performance.now() - started) },
       });
     } finally {
+      progressStopped = true;
+      clearInterval(heartbeatTimer);
+      progressAbort.abort();
       activeJobs.delete(jobId);
       body.fill(0);
       image?.fill(0);

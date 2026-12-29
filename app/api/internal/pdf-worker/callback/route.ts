@@ -12,11 +12,18 @@ import { releaseTelegramPdfSession } from "@/lib/models/telegram-session";
 import {
   MAIN_MENU_KEYBOARD,
   deleteTelegramMessage,
+  editTelegramMessage,
   replaceOrDeleteTelegramLoadingMessage,
   sendTelegramDocument,
   sendTelegramPlainMessage,
 } from "@/lib/telegram/telegram-api";
-import { sha256Hex, verifyPdfWorkerSignature, type PdfWorkerCallbackPayload } from "@/lib/pdf-worker/protocol";
+import {
+  PDF_WORKER_PROGRESS_MESSAGES,
+  sha256Hex,
+  verifyPdfWorkerSignature,
+  type PdfWorkerCallbackPayload,
+  type PdfWorkerProgressStage,
+} from "@/lib/pdf-worker/protocol";
 import { logPerf, runWithPerfContext } from "@/lib/perf";
 
 export const runtime = "nodejs";
@@ -67,6 +74,21 @@ export async function POST(req: NextRequest) {
     if (!job) return NextResponse.json({ ok: true, ignored: true });
     if (["succeeded", "failed", "cancelled"].includes(job.status)) {
       return NextResponse.json({ ok: true, duplicate: true });
+    }
+
+    // Best-effort stage progress update: edit the existing loading message in
+    // place without altering job status, leases, credits, or sending new messages.
+    if (payload.event === "progress") {
+      const stage = payload.stage as PdfWorkerProgressStage | undefined;
+      const text =
+        stage && Object.prototype.hasOwnProperty.call(PDF_WORKER_PROGRESS_MESSAGES, stage)
+          ? PDF_WORKER_PROGRESS_MESSAGES[stage]
+          : undefined;
+      if (!text || job.deliveryConfirmedAt || typeof job.loadingMessageId !== "number") {
+        return NextResponse.json({ ok: true, ignored: true });
+      }
+      await editTelegramMessage(job.chatId, job.loadingMessageId, text).catch(() => undefined);
+      return NextResponse.json({ ok: true, progress: stage });
     }
 
     // If Telegram delivery already succeeded but credit finalization was
@@ -120,6 +142,14 @@ export async function POST(req: NextRequest) {
       const image = Buffer.from(encoded, "base64");
       if (!image.length || image.length > 4 * 1024 * 1024 || sha256Hex(image).length !== 64) {
         throw new Error("Worker returned an invalid generated card.");
+      }
+
+      if (typeof job.loadingMessageId === "number") {
+        await editTelegramMessage(
+          job.chatId,
+          job.loadingMessageId,
+          PDF_WORKER_PROGRESS_MESSAGES.sending_card
+        ).catch(() => undefined);
       }
 
       const delivery = await sendTelegramDocument(

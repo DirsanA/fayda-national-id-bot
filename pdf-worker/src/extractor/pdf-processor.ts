@@ -21,6 +21,7 @@ export interface PdfProcessOptions {
   enableOcr?: boolean;
   enableMediaExtraction?: boolean;
   minTextCharsPerPage?: number;
+  onProgress?: (stage: "ocr") => void;
 }
 
 export interface PdfProcessSuccess {
@@ -295,6 +296,7 @@ export async function processPdfBuffer(
     const pages: PageExtraction[] = [];
     const ocrPages: number[] = [];
     let ocrAttempts = 0;
+    let ocrProgressSent = false;
     let mediaResult: MediaExtractionResult | undefined;
 
     for (let pageNum = 1; pageNum <= pagesToProcess; pageNum++) {
@@ -336,6 +338,10 @@ export async function processPdfBuffer(
       // Page has very little or no embedded text → likely scanned image page
       if (enableOcr && ocrAttempts < maxOcrPages) {
         ocrAttempts++;
+        if (!ocrProgressSent) {
+          ocrProgressSent = true;
+          options.onProgress?.("ocr");
+        }
         try {
           const pngBuffer = await renderPageToPng(page, 2.0);
           const ocrResult = await recognizePageImage(pngBuffer);
