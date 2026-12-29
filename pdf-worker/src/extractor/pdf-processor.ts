@@ -21,7 +21,7 @@ export interface PdfProcessOptions {
   enableOcr?: boolean;
   enableMediaExtraction?: boolean;
   minTextCharsPerPage?: number;
-  onProgress?: (stage: "ocr") => void;
+  onProgress?: (stage: "ocr" | "validating") => void;
 }
 
 export interface PdfProcessSuccess {

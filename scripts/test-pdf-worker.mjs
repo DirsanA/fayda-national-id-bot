@@ -247,7 +247,11 @@ async function runSuite({ label, workerCwd }) {
       throw new Error(`Digital PDF unexpectedly used OCR: ${JSON.stringify(digitalPayload.metrics)}`);
     }
     const digitalStages = progressCallbacks.get(digital.jobId) || [];
-    if (!digitalStages.includes("extracting") || !digitalStages.includes("preparing_card")) {
+    if (
+      !digitalStages.includes("extracting") ||
+      !digitalStages.includes("validating") ||
+      !digitalStages.includes("preparing_card")
+    ) {
       throw new Error(`Digital PDF missing expected progress stages: ${JSON.stringify(digitalStages)}`);
     }
     if (digitalStages.includes("ocr")) {
@@ -268,7 +272,12 @@ async function runSuite({ label, workerCwd }) {
       throw new Error("OCR did not use the local read-only pre-cached tessdata.");
     }
     const scannedStages = progressCallbacks.get(scanned.jobId) || [];
-    if (!scannedStages.includes("extracting") || !scannedStages.includes("ocr") || !scannedStages.includes("preparing_card")) {
+    if (
+      !scannedStages.includes("extracting") ||
+      !scannedStages.includes("ocr") ||
+      !scannedStages.includes("validating") ||
+      !scannedStages.includes("preparing_card")
+    ) {
       throw new Error(`Scanned PDF missing expected progress stages: ${JSON.stringify(scannedStages)}`);
     }
     console.log(`[${label}] scanned_progress_stages=${scannedStages.join(",")}`);

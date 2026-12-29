@@ -19,17 +19,109 @@ export type PdfWorkerProgressStage =
   | "received"
   | "extracting"
   | "ocr"
+  | "validating"
   | "preparing_card"
   | "sending_card"
   | "still_processing";
 
+export type PdfWorkerConcreteProgressStage = Exclude<PdfWorkerProgressStage, "still_processing">;
+
+export const PDF_PROGRESS_STAGE_ORDER: Record<PdfWorkerConcreteProgressStage, number> = {
+  received: 0,
+  extracting: 1,
+  ocr: 2,
+  validating: 3,
+  preparing_card: 4,
+  sending_card: 5,
+};
+
+export const PDF_PROGRESS_STAGES = [
+  { id: "received", label: "📄 PDF received successfully." },
+  { id: "extracting", label: "🔍 Extracting document information." },
+  { id: "validating", label: "🧠 Analyzing and validating extracted details." },
+  { id: "preparing_card", label: "⚙️ Preparing the ID card." },
+  { id: "sending_card", label: "📤 Delivering the completed ID card." },
+] as const;
+
+export interface PdfProgressFormatOptions {
+  /** Shown only when OCR was actually triggered on a scanned page. */
+  ocrUsed?: boolean;
+  /** Shown only when another PDF is currently being processed. */
+  queued?: boolean;
+  /** Appended on long-running heartbeats without advancing any stage. */
+  stillProcessing?: boolean;
+  /** Last known concrete stage when rendering a still_processing heartbeat. */
+  currentStage?: PdfWorkerConcreteProgressStage;
+}
+
+export function formatPdfProgressMessage(
+  stage: PdfWorkerProgressStage,
+  options: PdfProgressFormatOptions = {}
+): string {
+  const effectiveStage: PdfWorkerConcreteProgressStage =
+    stage === "still_processing" ? options.currentStage ?? "extracting" : stage;
+  const ocrUsed = Boolean(options.ocrUsed) || effectiveStage === "ocr";
+  const queued = Boolean(options.queued);
+  const stillProcessing = Boolean(options.stillProcessing) || stage === "still_processing";
+
+  // Map each real concrete stage to the 5 vertical step indices (0..4).
+  const activeIndex =
+    effectiveStage === "received"
+      ? -1
+      : effectiveStage === "extracting" || effectiveStage === "ocr"
+      ? 1
+      : effectiveStage === "validating"
+      ? 2
+      : effectiveStage === "preparing_card"
+      ? 3
+      : 4;
+
+  const completedThrough =
+    effectiveStage === "received"
+      ? 0
+      : effectiveStage === "extracting" || effectiveStage === "ocr"
+      ? 0
+      : effectiveStage === "validating"
+      ? 1
+      : effectiveStage === "preparing_card"
+      ? 2
+      : 3;
+
+  const lines: string[] = ["Processing your PDF..."];
+  if (queued) {
+    lines.push("🚦 Waiting in queue — another PDF is being processed.");
+  }
+  lines.push("");
+
+  for (let i = 0; i < PDF_PROGRESS_STAGES.length; i++) {
+    const step = PDF_PROGRESS_STAGES[i];
+    const icon = i <= completedThrough ? "✅" : i === activeIndex ? "⏳" : "⬜";
+    lines.push(`${icon} ${step.label}`);
+    if (i === 1 && ocrUsed) {
+      lines.push(
+        effectiveStage === "ocr" || i === activeIndex
+          ? "   ↳ 🖼 Running OCR on scanned pages..."
+          : "   ↳ 🖼 OCR completed on scanned pages."
+      );
+    }
+  }
+
+  if (stillProcessing && !queued) {
+    lines.push("");
+    lines.push("⏳ Still processing, please wait...");
+  }
+
+  return lines.join("\n");
+}
+
 export const PDF_WORKER_PROGRESS_MESSAGES: Record<PdfWorkerProgressStage, string> = {
-  received: "📄 PDF received.",
-  extracting: "🔍 Extracting document text...",
-  ocr: "🖼️ Scanned document detected. Running OCR...",
-  preparing_card: "⚙️ Preparing your ID card...",
-  sending_card: "📤 Sending your completed ID card...",
-  still_processing: "⏳ Your document is still processing. Please wait...",
+  received: formatPdfProgressMessage("received"),
+  extracting: formatPdfProgressMessage("extracting"),
+  ocr: formatPdfProgressMessage("ocr", { ocrUsed: true }),
+  validating: formatPdfProgressMessage("validating"),
+  preparing_card: formatPdfProgressMessage("preparing_card"),
+  sending_card: formatPdfProgressMessage("sending_card"),
+  still_processing: formatPdfProgressMessage("still_processing"),
 };
 
 export interface PdfWorkerJobOptions {

@@ -126,7 +126,7 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
         enableOcr: true,
         enableMediaExtraction: true,
         onProgress: (stage) => {
-          if (stage === "ocr") emitProgress("ocr");
+          emitProgress(stage);
         },
       });
       const extractMs = Math.round(performance.now() - extractStarted);

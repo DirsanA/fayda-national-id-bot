@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Collection } from "mongodb";
 import { getDb } from "@/lib/mongodb";
-import type { PdfWorkerJobOptions } from "@/lib/pdf-worker/protocol";
+import type {
+  PdfWorkerConcreteProgressStage,
+  PdfWorkerJobOptions,
+} from "@/lib/pdf-worker/protocol";
 
 export type PdfJobStatus =
   | "queued"
@@ -20,6 +23,9 @@ export interface PdfJobDocument {
   telegramUpdateId: string;
   telegramFileId: string;
   loadingMessageId?: number;
+  progressStage?: PdfWorkerConcreteProgressStage;
+  progressOcrUsed?: boolean;
+  lastProgressText?: string;
   options: PdfWorkerJobOptions;
   status: PdfJobStatus;
   dispatchAttempts: number;
@@ -64,6 +70,8 @@ export async function createPdfJob(args: {
   telegramUpdateId: string;
   telegramFileId: string;
   loadingMessageId?: number;
+  progressStage?: PdfWorkerConcreteProgressStage;
+  lastProgressText?: string;
   options: PdfWorkerJobOptions;
 }): Promise<PdfJobDocument> {
   const now = new Date();
@@ -75,6 +83,8 @@ export async function createPdfJob(args: {
     telegramUpdateId: args.telegramUpdateId,
     telegramFileId: args.telegramFileId,
     ...(typeof args.loadingMessageId === "number" ? { loadingMessageId: args.loadingMessageId } : {}),
+    ...(args.progressStage ? { progressStage: args.progressStage } : {}),
+    ...(args.lastProgressText ? { lastProgressText: args.lastProgressText } : {}),
     options: args.options,
     status: "queued",
     dispatchAttempts: 0,
@@ -214,6 +224,45 @@ export async function cancelPdfJob(jobId: string): Promise<PdfJobDocument | null
     },
     { $set: { status: "cancelled", updatedAt: new Date(), completedAt: new Date() } },
     { returnDocument: "after" }
+  );
+}
+
+/**
+ * Lightweight indexed check for whether another PDF job is currently active on
+ * the single-job worker (uses the existing { status: 1, updatedAt: 1 } index).
+ */
+export async function hasOtherActivePdfJob(excludeJobId: string): Promise<boolean> {
+  const existing = await (await jobs()).findOne(
+    {
+      _id: { $ne: excludeJobId },
+      status: { $in: ["dispatching", "accepted", "result_processing"] },
+      updatedAt: { $gte: new Date(Date.now() - 5 * 60 * 1000) },
+    },
+    { projection: { _id: 1 } }
+  );
+  return existing !== null;
+}
+
+export async function recordPdfJobProgress(args: {
+  jobId: string;
+  progressStage: PdfWorkerConcreteProgressStage;
+  progressOcrUsed?: boolean;
+  lastProgressText: string;
+}): Promise<void> {
+  const setFields: Record<string, unknown> = {
+    progressStage: args.progressStage,
+    lastProgressText: args.lastProgressText,
+    updatedAt: new Date(),
+  };
+  if (args.progressOcrUsed) {
+    setFields.progressOcrUsed = true;
+  }
+  await (await jobs()).updateOne(
+    {
+      _id: args.jobId,
+      status: { $in: ["queued", "dispatching", "accepted", "result_processing"] },
+    },
+    { $set: setFields }
   );
 }
 

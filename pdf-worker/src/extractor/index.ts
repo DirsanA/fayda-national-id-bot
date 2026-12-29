@@ -93,6 +93,7 @@ export async function extractPdfDocument(
     );
   }
 
+  options.onProgress?.("validating");
   const candidates = extractFieldCandidates(processed.pages);
   const { personal_information, address, quality_report } = validateAndBuildReport(
     candidates,

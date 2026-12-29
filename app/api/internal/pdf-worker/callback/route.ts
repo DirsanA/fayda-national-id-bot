@@ -4,6 +4,7 @@ import {
   completePdfJob,
   getPdfJob,
   markPdfJobDeliveryConfirmed,
+  recordPdfJobProgress,
   releasePdfJobResult,
 } from "@/lib/models/pdf-job";
 import { finalizePdfEntitlement as finalizeCredit } from "@/lib/models/pdf-credits";
@@ -18,10 +19,12 @@ import {
   sendTelegramPlainMessage,
 } from "@/lib/telegram/telegram-api";
 import {
-  PDF_WORKER_PROGRESS_MESSAGES,
+  PDF_PROGRESS_STAGE_ORDER,
+  formatPdfProgressMessage,
   sha256Hex,
   verifyPdfWorkerSignature,
   type PdfWorkerCallbackPayload,
+  type PdfWorkerConcreteProgressStage,
   type PdfWorkerProgressStage,
 } from "@/lib/pdf-worker/protocol";
 import { logPerf, runWithPerfContext } from "@/lib/perf";
@@ -80,13 +83,48 @@ export async function POST(req: NextRequest) {
     // place without altering job status, leases, credits, or sending new messages.
     if (payload.event === "progress") {
       const stage = payload.stage as PdfWorkerProgressStage | undefined;
-      const text =
-        stage && Object.prototype.hasOwnProperty.call(PDF_WORKER_PROGRESS_MESSAGES, stage)
-          ? PDF_WORKER_PROGRESS_MESSAGES[stage]
-          : undefined;
-      if (!text || job.deliveryConfirmedAt || typeof job.loadingMessageId !== "number") {
+      const isKnownStage =
+        stage === "received" ||
+        stage === "extracting" ||
+        stage === "ocr" ||
+        stage === "validating" ||
+        stage === "preparing_card" ||
+        stage === "sending_card" ||
+        stage === "still_processing";
+      if (!isKnownStage || job.deliveryConfirmedAt || typeof job.loadingMessageId !== "number") {
         return NextResponse.json({ ok: true, ignored: true });
       }
+
+      const prevStage: PdfWorkerConcreteProgressStage = job.progressStage ?? "received";
+      const prevRank = PDF_PROGRESS_STAGE_ORDER[prevStage] ?? 0;
+      const isHeartbeat = stage === "still_processing";
+
+      let effectiveStage: PdfWorkerConcreteProgressStage = prevStage;
+      if (!isHeartbeat) {
+        const incomingRank = PDF_PROGRESS_STAGE_ORDER[stage] ?? -1;
+        if (incomingRank < prevRank) {
+          return NextResponse.json({ ok: true, ignored: true, stale: true });
+        }
+        effectiveStage = stage;
+      }
+
+      const ocrUsed = Boolean(job.progressOcrUsed) || stage === "ocr";
+      const text = formatPdfProgressMessage(isHeartbeat ? "still_processing" : effectiveStage, {
+        currentStage: effectiveStage,
+        ocrUsed,
+        stillProcessing: isHeartbeat,
+      });
+
+      if (text === job.lastProgressText) {
+        return NextResponse.json({ ok: true, progress: stage, unchanged: true });
+      }
+
+      await recordPdfJobProgress({
+        jobId: job._id,
+        progressStage: effectiveStage,
+        progressOcrUsed: ocrUsed,
+        lastProgressText: text,
+      }).catch(() => undefined);
       await editTelegramMessage(job.chatId, job.loadingMessageId, text).catch(() => undefined);
       return NextResponse.json({ ok: true, progress: stage });
     }
@@ -145,11 +183,12 @@ export async function POST(req: NextRequest) {
       }
 
       if (typeof job.loadingMessageId === "number") {
-        await editTelegramMessage(
-          job.chatId,
-          job.loadingMessageId,
-          PDF_WORKER_PROGRESS_MESSAGES.sending_card
-        ).catch(() => undefined);
+        const sendingText = formatPdfProgressMessage("sending_card", {
+          ocrUsed: Boolean(job.progressOcrUsed),
+        });
+        if (sendingText !== job.lastProgressText) {
+          await editTelegramMessage(job.chatId, job.loadingMessageId, sendingText).catch(() => undefined);
+        }
       }
 
       const delivery = await sendTelegramDocument(

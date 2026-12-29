@@ -68,6 +68,7 @@ import {
   createPdfJob,
   failQueuedPdfJob,
   getPdfJob,
+  hasOtherActivePdfJob,
   listActivePdfJobsForUser,
   markPdfJobAccepted,
   markPdfJobDispatching,
@@ -75,6 +76,7 @@ import {
 import { dispatchPdfJobToWorker, isPdfWorkerEnabled } from "@/lib/pdf-worker/client";
 import {
   PDF_WORKER_PROGRESS_MESSAGES,
+  formatPdfProgressMessage,
   type PdfWorkerJobOptions,
 } from "@/lib/pdf-worker/protocol";
 import { downloadTelegramDocumentToBuffer } from "@/lib/pdf-worker/download";
@@ -492,6 +494,7 @@ async function handlePdfExtractionUpload(
         return;
       }
 
+      const initialProgressText = PDF_WORKER_PROGRESS_MESSAGES.received;
       const loadingMessageId = await getActiveTelegramLoadingMessageIdAsync();
       const job = await createPdfJob({
         requestId,
@@ -500,9 +503,19 @@ async function handlePdfExtractionUpload(
         telegramUpdateId,
         telegramFileId: String(doc.file_unique_id || doc.file_id || "unknown"),
         loadingMessageId: loadingMessageId ?? undefined,
+        progressStage: "received",
+        lastProgressText: initialProgressText,
         options: workerOptions,
       });
       pdfJobId = job._id;
+
+      // Show queue notice on the existing progress message only if another PDF
+      // is actually active on the single-job worker (no polling, no extra message).
+      const otherJobActive = await hasOtherActivePdfJob(job._id).catch(() => false);
+      if (otherJobActive) {
+        const queuedText = formatPdfProgressMessage("received", { queued: true });
+        await updateActiveTelegramLoading(chatId, queuedText, { action: "typing" }).catch(() => undefined);
+      }
 
       if (!(await isSessionStillProcessingPdf(userId, chatId, pdfAttemptId))) {
         await failQueuedPdfJob(job._id, "Cancelled before worker dispatch").catch(() => undefined);
@@ -579,9 +592,12 @@ async function handlePdfExtractionUpload(
       return;
     }
     if (workerDispatchFailed) {
+      const isBusy = /HTTP 503|busy/i.test(msg);
       await sendTelegramPlainMessage(
         chatId,
-        "⚠️ The PDF processing service is currently busy or unavailable. Please try again in a moment.\n\nYour PDF balance was not charged. No card has been generated.",
+        isBusy
+          ? "🚦 Another PDF is currently being processed. Please wait a moment and upload your PDF again.\n\nYour PDF balance was not charged. No card has been generated."
+          : "⚠️ The PDF processing service is currently busy or unavailable. Please try again in a moment.\n\nYour PDF balance was not charged. No card has been generated.",
         { reply_markup: MAIN_MENU_KEYBOARD }
       );
     } else {
