@@ -1,5 +1,6 @@
 import path from "path";
 import fs from "fs";
+import { createHash } from "node:crypto";
 import { createCanvas, loadImage, GlobalFonts, Image } from "@napi-rs/canvas";
 import type { CardPhotoStyle, EthiopianIdData } from "@/types/id-card";
 import { formatGregorianDate } from "@/lib/date-utils";
@@ -930,17 +931,24 @@ async function loadServerImage(src: string): Promise<any> {
   if (!src) return null;
   try {
     if (src.startsWith("data:")) {
-      let inFlight = inFlightServerImages.get(src);
+      // Key in-flight deduplication by SHA-256 digest instead of retaining full
+      // base64 image payloads as Map keys.
+      const key = createHash("sha256").update(src).digest("hex");
+      let inFlight = inFlightServerImages.get(key);
       if (!inFlight) {
         inFlight = (async () => {
           const parts = src.split(",");
           if (parts.length <= 1) return null;
           const buf = Buffer.from(parts[1], "base64");
-          return await loadImage(buf);
+          try {
+            return await loadImage(buf);
+          } finally {
+            buf.fill(0);
+          }
         })().finally(() => {
-          inFlightServerImages.delete(src);
+          inFlightServerImages.delete(key);
         });
-        inFlightServerImages.set(src, inFlight);
+        inFlightServerImages.set(key, inFlight);
       }
       return await inFlight;
     } else if (src.startsWith("/")) {

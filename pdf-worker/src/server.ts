@@ -77,6 +77,7 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
         loadExtractor(),
         loadRenderer(),
       ]);
+      const extractStarted = performance.now();
       const result = await extractPdfDocument(body, {
         fileName: "telegram-document.pdf",
         maxBytes: PDF_WORKER_MAX_BYTES,
@@ -85,6 +86,7 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
         enableOcr: true,
         enableMediaExtraction: true,
       });
+      const extractMs = Math.round(performance.now() - extractStarted);
 
       if (!result.success) {
         result.media_buffers?.photo?.fill(0);
@@ -96,37 +98,51 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
             code: result.error?.code || "PROCESSING_ERROR",
             message: result.error?.message || "PDF processing failed.",
           },
-          metrics: { total_ms: Math.round(performance.now() - started) },
+          metrics: {
+            extract_ms: extractMs,
+            total_ms: Math.round(performance.now() - started),
+          },
         });
         return;
       }
 
       demoData = mapExtractionToDemoCard(result);
+      const renderStarted = performance.now();
       image = await renderExtractedCard({
         demoData,
         templateId: options.templateId,
         photoStyle: options.photoStyle,
       });
+      const renderMs = Math.round(performance.now() - renderStarted);
       if (image.length > 4 * 1024 * 1024) {
         await postResult({
           version: "1",
           jobId,
           ok: false,
           error: { code: "OUTPUT_TOO_LARGE", message: "Generated card exceeded the safe delivery size." },
-          metrics: { total_ms: Math.round(performance.now() - started) },
+          metrics: {
+            extract_ms: extractMs,
+            render_ms: renderMs,
+            total_ms: Math.round(performance.now() - started),
+          },
         });
         return;
       }
 
+      const mem = process.memoryUsage();
       await postResult({
         version: "1",
         jobId,
         ok: true,
         output: { imageBase64: image.toString("base64"), fileName: "fayda-pdf-card.png" },
         metrics: {
+          extract_ms: extractMs,
+          render_ms: renderMs,
           total_ms: Math.round(performance.now() - started),
           pages_processed: result.document_metadata.pagesProcessed,
           ocr_pages: result.document_metadata.ocrPages.length,
+          rss_mb: Math.round(mem.rss / (1024 * 1024)),
+          heap_used_mb: Math.round(mem.heapUsed / (1024 * 1024)),
         },
       });
     } catch (error) {
@@ -153,12 +169,15 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
   if (req.method === "GET" && (url.pathname === "/healthz" || url.pathname === "/readyz")) {
+    const mem = process.memoryUsage();
     sendJson(res, 200, {
       ok: true,
       service: "pdf-worker",
       active_jobs: activeJobs.size,
       queued_jobs: 0,
       max_concurrent_jobs: maxConcurrentJobs,
+      rss_mb: Math.round(mem.rss / (1024 * 1024)),
+      heap_used_mb: Math.round(mem.heapUsed / (1024 * 1024)),
     });
     return;
   }

@@ -71,6 +71,13 @@ let ocrTail: Promise<void> = Promise.resolve();
 async function getWorker(languages: "eng+amh" | "eng"): Promise<TesseractWorker> {
   if (languages === "eng+amh") {
     if (bilingualWorker) return bilingualWorker;
+    // Keep at most one resident Tesseract worker to avoid exceeding 512 MB RAM on Render Free.
+    if (englishWorker) {
+      const old = englishWorker;
+      englishWorker = null;
+      englishWorkerPromise = null;
+      await old.terminate().catch(() => undefined);
+    }
     if (!bilingualWorkerPromise) {
       bilingualWorkerPromise = createWorker(languages, 1, { logger: () => {}, ...getTessdataOptions() })
         .then((worker) => {
@@ -87,6 +94,12 @@ async function getWorker(languages: "eng+amh" | "eng"): Promise<TesseractWorker>
   }
 
   if (englishWorker) return englishWorker;
+  if (bilingualWorker) {
+    const old = bilingualWorker;
+    bilingualWorker = null;
+    bilingualWorkerPromise = null;
+    await old.terminate().catch(() => undefined);
+  }
   if (!englishWorkerPromise) {
     englishWorkerPromise = createWorker(languages, 1, { logger: () => {}, ...getTessdataOptions() })
       .then((worker) => {

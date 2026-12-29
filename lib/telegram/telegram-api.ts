@@ -1,5 +1,6 @@
 import {
   getActiveTelegramLoading,
+  getLoadingDelayMsForUpdate,
   getTelegramUpdateChatId,
   isStartOrRestartCommand,
   shouldShowTelegramLoading,
@@ -7,6 +8,7 @@ import {
   TelegramLoadingSession,
   type TelegramChatAction,
 } from "@/lib/telegram/loading";
+import { logPerf } from "@/lib/perf";
 
 export const TELEGRAM_API_BASE = "https://api.telegram.org";
 
@@ -29,34 +31,103 @@ export const MAIN_MENU_KEYBOARD = {
   persistent: true,
 };
 
-export async function fetchWithRetry(url: string, options: RequestInit, maxRetries = 3, timeoutMs = 25000): Promise<Response> {
+const IDEMPOTENT_METHODS = new Set([
+  "editMessageText",
+  "deleteMessage",
+  "sendChatAction",
+  "getFile",
+]);
+
+function isTransientHttpStatus(status: number): boolean {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function isSafePreDeliveryNetworkError(err: any): boolean {
+  const code = err?.code || err?.cause?.code;
+  return (
+    code === "UND_ERR_CONNECT_TIMEOUT" ||
+    code === "ECONNREFUSED" ||
+    code === "EAI_AGAIN" ||
+    code === "ENOTFOUND"
+  );
+}
+
+function computeRetryDelayMs(attempt: number, retryAfterSec?: number): number {
+  if (typeof retryAfterSec === "number" && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+    return Math.min(10_000, Math.ceil(retryAfterSec * 1000));
+  }
+  const base = Math.min(5_000, 300 * 2 ** (attempt - 1));
+  return Math.round(base * (0.5 + Math.random() * 0.5));
+}
+
+async function extractRetryAfterSeconds(res: Response): Promise<number | undefined> {
+  const headerVal = Number(res.headers.get("retry-after"));
+  if (Number.isFinite(headerVal) && headerVal > 0) return headerVal;
+  if (res.status === 429) {
+    const body = await res.clone().json().catch(() => null);
+    const bodyRetry = Number(body?.parameters?.retry_after);
+    if (Number.isFinite(bodyRetry) && bodyRetry > 0) return bodyRetry;
+  }
+  return undefined;
+}
+
+export async function fetchWithRetry(
+  url: string,
+  options: RequestInit,
+  maxRetries = 3,
+  timeoutMs = 25000
+): Promise<Response> {
   const startedAt = performance.now();
   const apiMethod = url.slice(url.lastIndexOf("/") + 1).split("?")[0];
+  const isIdempotent = IDEMPOTENT_METHODS.has(apiMethod);
   let lastError: any = null;
+
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
 
     try {
       const res = await fetch(url, {
         ...options,
         signal: controller.signal,
       });
-      console.info(JSON.stringify({
-        metric: "telegram_api_delivery_ms",
+
+      const canRetryStatus =
+        attempt < maxRetries &&
+        isTransientHttpStatus(res.status) &&
+        (isIdempotent || res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504);
+
+      logPerf("telegram_api_delivery_ms", performance.now() - startedAt, res.ok, {
         method: apiMethod,
-        duration_ms: Math.round(performance.now() - startedAt),
         attempt,
-        http_ok: res.ok,
-      }));
+        http_status: res.status,
+      });
+
+      if (canRetryStatus) {
+        const retryAfter = res.status === 429 ? await extractRetryAfterSeconds(res) : undefined;
+        const delay = computeRetryDelayMs(attempt, retryAfter);
+        await new Promise((r) => setTimeout(r, delay));
+        continue;
+      }
+
       return res;
     } catch (err: any) {
       lastError = err;
+      const canRetryError =
+        attempt < maxRetries && (isIdempotent || isSafePreDeliveryNetworkError(err));
       const isTimeout = err?.name === "AbortError" || err?.code === "UND_ERR_CONNECT_TIMEOUT";
-      console.warn(`[Network] Attempt ${attempt}/${maxRetries} failed (${isTimeout ? "Timeout" : err?.message}). Retrying...`);
-      if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      console.warn(
+        `[Network] ${apiMethod} attempt ${attempt}/${maxRetries} failed (${isTimeout ? "Timeout" : err?.message}).${canRetryError ? " Retrying..." : " Stopping."}`
+      );
+      if (!canRetryError) {
+        logPerf("telegram_api_delivery_ms", performance.now() - startedAt, false, {
+          method: apiMethod,
+          attempt,
+        });
+        throw err;
       }
+      await new Promise((r) => setTimeout(r, computeRetryDelayMs(attempt)));
     } finally {
       clearTimeout(timer);
     }
@@ -113,10 +184,15 @@ async function sendMarkdownMessageRaw(
     const result = await res.json().catch(() => null);
     if (!res.ok) {
       console.error(`[Telegram sendMessage rejected] chat=${chatId} status=${res.status}:`, result);
-      const { parse_mode: _ignoredParseMode, ...plainExtra } = extra;
-      const fallback = await sendPlainMessageRaw(chatId, text, plainExtra);
-      if (fallback?.ok) return fallback;
-      console.error(`[Telegram plain-text fallback failed] chat=${chatId}:`, fallback);
+      const description = String(result?.description || "");
+      // Only fall back to plain text on Markdown entity parsing errors, never on
+      // 403 (bot blocked), 429, chat-not-found, or 5xx responses.
+      if (res.status === 400 && /parse entities|can't parse/i.test(description)) {
+        const { parse_mode: _ignoredParseMode, ...plainExtra } = extra;
+        const fallback = await sendPlainMessageRaw(chatId, text, plainExtra);
+        if (fallback?.ok) return fallback;
+        console.error(`[Telegram plain-text fallback failed] chat=${chatId}:`, fallback);
+      }
     }
     return result;
   } catch (err) {
@@ -224,6 +300,7 @@ export function createTelegramLoadingSession(update: any): TelegramLoadingSessio
 
   return new TelegramLoadingSession({
     chatId,
+    delayMs: getLoadingDelayMsForUpdate(update),
     preserveReplyKeyboard: isStartOrRestartCommand(update),
     transport: {
       send: (targetChatId, text, extra) => sendPlainMessageRaw(targetChatId, text, extra, 2, 8000),
@@ -417,6 +494,7 @@ async function uploadTelegramDocument(
   timeoutMs = 120000
 ) {
   const token = getBotToken();
+  const startedAt = performance.now();
   let lastError: any = null;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -432,6 +510,7 @@ async function uploadTelegramDocument(
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
 
     try {
       const res = await fetch(`${TELEGRAM_API_BASE}/bot${token}/sendDocument`, {
@@ -439,6 +518,16 @@ async function uploadTelegramDocument(
         body: formData,
         signal: controller.signal,
       });
+      logPerf("telegram_api_delivery_ms", performance.now() - startedAt, res.ok, {
+        method: "sendDocument",
+        attempt,
+        http_status: res.status,
+      });
+      if (attempt < maxRetries && (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504)) {
+        const retryAfter = res.status === 429 ? await extractRetryAfterSeconds(res) : undefined;
+        await new Promise((r) => setTimeout(r, computeRetryDelayMs(attempt, retryAfter)));
+        continue;
+      }
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.ok) {
         console.error(`[Telegram sendDocument Error] HTTP ${res.status}:`, data);
@@ -446,11 +535,19 @@ async function uploadTelegramDocument(
       return data;
     } catch (err: any) {
       lastError = err;
+      const canRetry = attempt < maxRetries && isSafePreDeliveryNetworkError(err);
       const isTimeout = err?.name === "AbortError" || err?.code === "UND_ERR_CONNECT_TIMEOUT";
-      console.warn(`[Telegram sendDocument] Attempt ${attempt}/${maxRetries} failed (${isTimeout ? "Timeout" : err?.message}). Retrying...`);
-      if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      console.warn(
+        `[Telegram sendDocument] Attempt ${attempt}/${maxRetries} failed (${isTimeout ? "Timeout" : err?.message}).${canRetry ? " Retrying..." : " Stopping."}`
+      );
+      if (!canRetry) {
+        logPerf("telegram_api_delivery_ms", performance.now() - startedAt, false, {
+          method: "sendDocument",
+          attempt,
+        });
+        break;
       }
+      await new Promise((r) => setTimeout(r, computeRetryDelayMs(attempt)));
     } finally {
       clearTimeout(timer);
     }

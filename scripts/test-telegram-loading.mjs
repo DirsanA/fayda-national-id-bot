@@ -370,10 +370,15 @@ try {
   });
 
   // Integration tests against telegram-api.ts with mocked fetch
+  const perfSrcPath = path.join(root, "lib", "perf.ts");
+  await loadTsModule(perfSrcPath, "perf.mjs");
   const telegramApi = await loadTsModule(
     telegramApiSrcPath,
     "telegram-api.mjs",
-    (src) => src.replaceAll("@/lib/telegram/loading", "./loading.mjs")
+    (src) =>
+      src
+        .replaceAll("@/lib/telegram/loading", "./loading.mjs")
+        .replaceAll("@/lib/perf", "./perf.mjs")
   );
   const prevToken = process.env.TELEGRAM_BOT_TOKEN;
   const prevFetch = globalThis.fetch;
@@ -395,10 +400,11 @@ try {
 
       const session = telegramApi.createTelegramLoadingSession({
         update_id: 1,
-        message: { chat: { id: 888 }, text: "/balance" },
+        message: { chat: { id: 888 }, text: "123456" },
       });
       await session.start();
       await runWithTelegramLoading(session, async () => {
+        await new Promise((r) => setTimeout(r, 15));
         await telegramApi.sendTelegramMessage(888, "💰 *Balance:* 3", {
           reply_markup: telegramApi.MAIN_MENU_KEYBOARD,
         });
@@ -477,6 +483,61 @@ try {
       assert.ok(requests.some((r) => r.method === "editMessageText" && r.body.message_id === 900));
       assert.ok(requests.some((r) => r.method === "sendMessage" && r.body.text === "PDF failed"));
       assert.ok(requests.some((r) => r.method === "deleteMessage" && r.body.message_id === 900));
+    });
+
+    await test("telegram-api end-to-end: fast /balance skips loading round-trip completely", async () => {
+      const requests = [];
+      globalThis.fetch = async (url, init) => {
+        const method = String(url).split("/").pop();
+        const body = init?.body && typeof init.body === "string" ? JSON.parse(init.body) : null;
+        requests.push({ method, body });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 950 } }), { status: 200 });
+      };
+
+      const session = telegramApi.createTelegramLoadingSession({
+        update_id: 3,
+        message: { chat: { id: 888 }, text: "/balance" },
+      });
+      await session.start();
+      await runWithTelegramLoading(session, async () => {
+        await telegramApi.sendTelegramMessage(888, "💰 Balance: 5", {
+          reply_markup: telegramApi.MAIN_MENU_KEYBOARD,
+        });
+      });
+      await session.cleanup();
+
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].method, "sendMessage");
+      assert.equal(requests[0].body.text, "💰 Balance: 5");
+    });
+
+    await test("telegram-api end-to-end: 403 blocked user does not trigger plain-text fallback", async () => {
+      const requests = [];
+      globalThis.fetch = async (url) => {
+        requests.push(String(url).split("/").pop());
+        return new Response(JSON.stringify({ ok: false, error_code: 403, description: "Forbidden: bot was blocked" }), { status: 403 });
+      };
+      await telegramApi.sendTelegramMessage(888, "Hi");
+      assert.equal(requests.length, 1);
+    });
+
+    await test("telegram-api end-to-end: 429 honors Retry-After header", async () => {
+      const requests = [];
+      const t0 = performance.now();
+      globalThis.fetch = async () => {
+        requests.push(performance.now());
+        if (requests.length === 1) {
+          return new Response(
+            JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 0.08 } }),
+            { status: 429, headers: { "retry-after": "0.08" } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 960 } }), { status: 200 });
+      };
+      const res = await telegramApi.sendTelegramMessage(888, "Rate limited");
+      assert.equal(res.ok, true);
+      assert.equal(requests.length, 2);
+      assert.ok(performance.now() - t0 >= 60, "Expected Retry-After delay to be honored");
     });
 
     await test("telegram-api end-to-end: photo send causes final text to send below and delete loading", async () => {

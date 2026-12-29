@@ -52,11 +52,32 @@ if (!globalForMedia.pendingDemoMedia) {
   globalForMedia.pendingDemoMedia = new Map();
 }
 
+const MAX_PENDING_MEDIA = 100;
+const PENDING_MEDIA_TTL_MS = 10 * 60 * 1000;
+
+function boundPendingDemoMedia(now: number) {
+  const map = globalForMedia.pendingDemoMedia!;
+  for (const [uid, entry] of map) {
+    if (now - entry.updatedAt > PENDING_MEDIA_TTL_MS) {
+      entry.photoBuffer?.fill(0);
+      map.delete(uid);
+    }
+  }
+  while (map.size >= MAX_PENDING_MEDIA) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.get(oldest)?.photoBuffer?.fill(0);
+    map.delete(oldest);
+  }
+}
+
 export function setPendingDemoMedia(
   userId: number,
   media: { photoBuffer?: Buffer }
 ) {
-  globalForMedia.pendingDemoMedia!.set(userId, { ...media, updatedAt: Date.now() });
+  const now = Date.now();
+  boundPendingDemoMedia(now);
+  globalForMedia.pendingDemoMedia!.set(userId, { ...media, updatedAt: now });
 }
 
 export function getPendingDemoMedia(
@@ -64,7 +85,8 @@ export function getPendingDemoMedia(
 ): { photoBuffer?: Buffer } | undefined {
   const entry = globalForMedia.pendingDemoMedia!.get(userId);
   if (!entry) return undefined;
-  if (Date.now() - entry.updatedAt > 10 * 60 * 1000) {
+  if (Date.now() - entry.updatedAt > PENDING_MEDIA_TTL_MS) {
+    entry.photoBuffer?.fill(0);
     globalForMedia.pendingDemoMedia!.delete(userId);
     return undefined;
   }
@@ -72,6 +94,8 @@ export function getPendingDemoMedia(
 }
 
 export function clearPendingDemoMedia(userId: number) {
+  const entry = globalForMedia.pendingDemoMedia?.get(userId);
+  entry?.photoBuffer?.fill(0);
   globalForMedia.pendingDemoMedia?.delete(userId);
 }
 

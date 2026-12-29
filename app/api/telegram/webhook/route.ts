@@ -1,5 +1,6 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { claimTelegramUpdate } from "@/lib/models/telegram-update";
+import { logPerf, runWithPerfContext } from "@/lib/perf";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -100,41 +101,59 @@ export async function POST(req: NextRequest) {
 
     const scheduleHandleUpdate = (opLabel: string, updateType: string) => {
       after(async () => {
-        const workStartedAt = performance.now();
-        if (typeof updateId === "number") {
-          let claimTimer: NodeJS.Timeout | undefined;
-          try {
-            const claimed = await Promise.race([
-              claimTelegramUpdate(updateId),
-              new Promise<null>((resolve) => {
-                claimTimer = setTimeout(() => resolve(null), 4000);
-                claimTimer.unref?.();
-              }),
-            ]);
-            if (claimed === false) {
-              console.info(JSON.stringify({ metric: "telegram_update_deduped_durable", update_id: updateId }));
-              return;
-            }
-          } catch (error) {
-            console.error("[Telegram Webhook] Durable update claim failed; using local dedupe:", error);
-          } finally {
-            if (claimTimer) clearTimeout(claimTimer);
-          }
-        }
+        await runWithPerfContext(
+          {
+            service: "vercel-bot",
+            updateId: typeof updateId === "number" ? updateId : undefined,
+          },
+          async () => {
+            const workStartedAt = performance.now();
+            // Overlap cold-start module import with durable MongoDB update claim.
+            const botServicePromise = import("@/lib/telegram/bot-service");
 
-        try {
-          const { handleTelegramUpdate } = await import("@/lib/telegram/bot-service");
-          await handleTelegramUpdate(update);
-        } catch (handlerErr: unknown) {
-          const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
-          console.error(`[Telegram Webhook] ${updateType === "callback_query" ? "Callback handler" : "Update handler"} failed:`, msg);
-        } finally {
-          console.info(JSON.stringify({
-            metric: "telegram_update_handler_ms",
-            duration_ms: Math.round(performance.now() - workStartedAt),
-            operation: opLabel,
-          }));
-        }
+            if (typeof updateId === "number") {
+              const dedupeStartedAt = performance.now();
+              let claimTimer: NodeJS.Timeout | undefined;
+              try {
+                const claimed = await Promise.race([
+                  claimTelegramUpdate(updateId),
+                  new Promise<null>((resolve) => {
+                    claimTimer = setTimeout(() => resolve(null), 4000);
+                    claimTimer.unref?.();
+                  }),
+                ]);
+                logPerf("telegram_update_dedupe_ms", performance.now() - dedupeStartedAt, claimed !== null, {
+                  claimed: claimed === true,
+                });
+                if (claimed === false) {
+                  logPerf("telegram_update_deduped_durable", performance.now() - workStartedAt, true, {
+                    operation: opLabel,
+                  });
+                  return;
+                }
+              } catch (error) {
+                logPerf("telegram_update_dedupe_ms", performance.now() - dedupeStartedAt, false);
+                console.error("[Telegram Webhook] Durable update claim failed; using local dedupe:", error);
+              } finally {
+                if (claimTimer) clearTimeout(claimTimer);
+              }
+            }
+
+            let handlerOk = true;
+            try {
+              const { handleTelegramUpdate } = await botServicePromise;
+              await handleTelegramUpdate(update);
+            } catch (handlerErr: unknown) {
+              handlerOk = false;
+              const msg = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
+              console.error(`[Telegram Webhook] ${updateType === "callback_query" ? "Callback handler" : "Update handler"} failed:`, msg);
+            } finally {
+              logPerf("telegram_update_handler_ms", performance.now() - workStartedAt, handlerOk, {
+                operation: opLabel,
+              });
+            }
+          }
+        );
       });
     };
 

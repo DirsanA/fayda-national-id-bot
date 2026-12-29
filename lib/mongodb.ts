@@ -1,4 +1,5 @@
 import { MongoClient, Db } from "mongodb";
+import { logPerf } from "@/lib/perf";
 
 const uri = process.env.db_url || process.env.MONGODB_URI || "";
 
@@ -7,7 +8,6 @@ if (!uri) {
 }
 
 let client: MongoClient | null = null;
-let clientPromise: Promise<MongoClient> | null = null;
 
 declare global {
   // eslint-disable-next-line no-var
@@ -20,6 +20,7 @@ export async function getMongoClient(): Promise<MongoClient> {
   }
 
   if (!global._mongoClientPromise) {
+    const connectStartedAt = performance.now();
     client = new MongoClient(uri, {
       monitorCommands: true,
       maxPoolSize: 10,
@@ -30,27 +31,28 @@ export async function getMongoClient(): Promise<MongoClient> {
     });
     client.on("commandSucceeded", (event) => {
       if (event.duration < 200 && process.env.MONGODB_VERBOSE_METRICS !== "true") return;
-      console.info(JSON.stringify({
-        metric: "mongodb_command_ms",
+      logPerf("mongodb_command_ms", event.duration, true, {
         command: event.commandName,
         database: event.databaseName,
-        duration_ms: event.duration,
-        ok: true,
-      }));
+      });
     });
     client.on("commandFailed", (event) => {
-      console.warn(JSON.stringify({
-        metric: "mongodb_command_ms",
+      logPerf("mongodb_command_ms", event.duration, false, {
         command: event.commandName,
         database: event.databaseName,
-        duration_ms: event.duration,
-        ok: false,
-      }));
+      });
     });
-    global._mongoClientPromise = client.connect().catch((err) => {
-      global._mongoClientPromise = undefined;
-      throw err;
-    });
+    global._mongoClientPromise = client
+      .connect()
+      .then((connected) => {
+        logPerf("mongodb_connect_ms", performance.now() - connectStartedAt, true);
+        return connected;
+      })
+      .catch((err) => {
+        logPerf("mongodb_connect_ms", performance.now() - connectStartedAt, false);
+        global._mongoClientPromise = undefined;
+        throw err;
+      });
   }
   return global._mongoClientPromise;
 }

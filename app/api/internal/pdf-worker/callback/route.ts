@@ -17,6 +17,7 @@ import {
   sendTelegramPlainMessage,
 } from "@/lib/telegram/telegram-api";
 import { sha256Hex, verifyPdfWorkerSignature, type PdfWorkerCallbackPayload } from "@/lib/pdf-worker/protocol";
+import { logPerf, runWithPerfContext } from "@/lib/perf";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -60,94 +61,104 @@ export async function POST(req: NextRequest) {
     return fail("Invalid callback payload.");
   }
 
-  let job = await getPdfJob(jobId);
-  if (!job) return NextResponse.json({ ok: true, ignored: true });
-  if (["succeeded", "failed", "cancelled"].includes(job.status)) {
-    return NextResponse.json({ ok: true, duplicate: true });
-  }
+  return runWithPerfContext({ service: "vercel-callback", requestId: jobId }, async () => {
+    const callbackStartedAt = performance.now();
+    let job = await getPdfJob(jobId);
+    if (!job) return NextResponse.json({ ok: true, ignored: true });
+    if (["succeeded", "failed", "cancelled"].includes(job.status)) {
+      return NextResponse.json({ ok: true, duplicate: true });
+    }
 
-  // If Telegram delivery already succeeded but credit finalization was
-  // interrupted, retry only the idempotent MongoDB finalization step. Never
-  // send the document twice.
-  if (job.status === "result_processing" && job.deliveryConfirmedAt) {
+    // If Telegram delivery already succeeded but credit finalization was
+    // interrupted, retry only the idempotent MongoDB finalization step. Never
+    // send the document twice.
+    if (job.status === "result_processing" && job.deliveryConfirmedAt) {
+      try {
+        await finalizeCredit(job.requestId, true);
+        await completePdfJob({ jobId, ok: true, metrics: payload.metrics });
+        await releasePdfSession(job);
+        if (typeof job.loadingMessageId === "number") {
+          await deleteTelegramMessage(job.chatId, job.loadingMessageId).catch(() => undefined);
+        }
+        logPerf("pdf_callback_total_ms", performance.now() - callbackStartedAt, true, { recovered: true });
+        return NextResponse.json({ ok: true, recovered: true });
+      } catch (error) {
+        logPerf("pdf_callback_total_ms", performance.now() - callbackStartedAt, false, { recovered: true });
+        return fail(error instanceof Error ? error.message : "Credit finalization failed.", 503);
+      }
+    }
+
+    const claimed = await claimPdfJobResult(jobId);
+    if (!claimed) return NextResponse.json({ ok: true, duplicate: true });
+    job = claimed;
+
+    if (!payload.ok) {
+      const errorCode = payload.error?.code || "WORKER_ERROR";
+      const errorMessage = payload.error?.message || "PDF processing failed.";
+      try {
+        await finalizeCredit(job.requestId, false, errorMessage);
+        await completePdfJob({ jobId, ok: false, errorCode, errorMessage, metrics: payload.metrics });
+      } catch (error) {
+        await releasePdfJobResult(jobId);
+        logPerf("pdf_callback_total_ms", performance.now() - callbackStartedAt, false, { error_code: errorCode });
+        return fail(error instanceof Error ? error.message : "Failed to record PDF failure.", 503);
+      }
+      await releasePdfSession(job);
+      await replaceOrDeleteTelegramLoadingMessage(
+        job.chatId,
+        job.loadingMessageId,
+        "Could not generate the card from this PDF. Your PDF entitlement was restored. Please try again.",
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
+      logPerf("pdf_callback_total_ms", performance.now() - callbackStartedAt, true, { worker_ok: false, error_code: errorCode });
+      return NextResponse.json({ ok: true });
+    }
+
+    let deliveryConfirmed = false;
     try {
+      const encoded = payload.output?.imageBase64 || "";
+      const image = Buffer.from(encoded, "base64");
+      if (!image.length || image.length > 4 * 1024 * 1024 || sha256Hex(image).length !== 64) {
+        throw new Error("Worker returned an invalid generated card.");
+      }
+
+      const delivery = await sendTelegramDocument(
+        job.chatId,
+        image,
+        payload.output?.fileName || "fayda-pdf-card.png",
+        "🪪 *Card generated successfully!*\nThank you."
+      );
+      image.fill(0);
+      if (!delivery?.ok) throw new Error("Telegram rejected the generated card.");
+
+      const confirmedJob = await markPdfJobDeliveryConfirmed(jobId);
+      if (!confirmedJob) {
+        await finalizeCredit(job.requestId, false, "Cancelled by user");
+        return NextResponse.json({ ok: true, cancelled: true });
+      }
+      deliveryConfirmed = true;
       await finalizeCredit(job.requestId, true);
       await completePdfJob({ jobId, ok: true, metrics: payload.metrics });
       await releasePdfSession(job);
+      await sendTelegramPlainMessage(job.chatId, "Successfully generated. Thank you!", { reply_markup: MAIN_MENU_KEYBOARD });
       if (typeof job.loadingMessageId === "number") {
         await deleteTelegramMessage(job.chatId, job.loadingMessageId).catch(() => undefined);
       }
-      return NextResponse.json({ ok: true, recovered: true });
+      logPerf("pdf_callback_total_ms", performance.now() - callbackStartedAt, true, { worker_ok: true });
+      return NextResponse.json({ ok: true });
     } catch (error) {
-      return fail(error instanceof Error ? error.message : "Credit finalization failed.", 503);
-    }
-  }
-
-  const claimed = await claimPdfJobResult(jobId);
-  if (!claimed) return NextResponse.json({ ok: true, duplicate: true });
-  job = claimed;
-
-  if (!payload.ok) {
-    const errorCode = payload.error?.code || "WORKER_ERROR";
-    const errorMessage = payload.error?.message || "PDF processing failed.";
-    try {
-      await finalizeCredit(job.requestId, false, errorMessage);
-      await completePdfJob({ jobId, ok: false, errorCode, errorMessage, metrics: payload.metrics });
-    } catch (error) {
+      logPerf("pdf_callback_total_ms", performance.now() - callbackStartedAt, false, { delivery_confirmed: deliveryConfirmed });
+      if (deliveryConfirmed) {
+        return fail("Credit finalization is temporarily unavailable.", 503);
+      }
+      const current = await getPdfJob(jobId).catch(() => null);
+      if (current?.status === "cancelled") {
+        await finalizeCredit(job.requestId, false, "Cancelled by user").catch(() => undefined);
+        return NextResponse.json({ ok: true, cancelled: true });
+      }
       await releasePdfJobResult(jobId);
-      return fail(error instanceof Error ? error.message : "Failed to record PDF failure.", 503);
+      return fail(error instanceof Error ? error.message : "Failed to deliver generated card.", 503);
     }
-    await releasePdfSession(job);
-    await replaceOrDeleteTelegramLoadingMessage(
-      job.chatId,
-      job.loadingMessageId,
-      "Could not generate the card from this PDF. Your PDF entitlement was restored. Please try again.",
-      { reply_markup: MAIN_MENU_KEYBOARD }
-    );
-    return NextResponse.json({ ok: true });
-  }
-
-  let deliveryConfirmed = false;
-  try {
-    const encoded = payload.output?.imageBase64 || "";
-    const image = Buffer.from(encoded, "base64");
-    if (!image.length || image.length > 4 * 1024 * 1024 || sha256Hex(image).length !== 64) {
-      throw new Error("Worker returned an invalid generated card.");
-    }
-
-    const delivery = await sendTelegramDocument(
-      job.chatId,
-      image,
-      payload.output?.fileName || "fayda-pdf-card.png",
-      "🪪 *Card generated successfully!*\nThank you."
-    );
-    if (!delivery?.ok) throw new Error("Telegram rejected the generated card.");
-
-    const confirmedJob = await markPdfJobDeliveryConfirmed(jobId);
-    if (!confirmedJob) {
-      await finalizeCredit(job.requestId, false, "Cancelled by user");
-      return NextResponse.json({ ok: true, cancelled: true });
-    }
-    deliveryConfirmed = true;
-    await finalizeCredit(job.requestId, true);
-    await completePdfJob({ jobId, ok: true, metrics: payload.metrics });
-    await releasePdfSession(job);
-    await sendTelegramPlainMessage(job.chatId, "Successfully generated. Thank you!", { reply_markup: MAIN_MENU_KEYBOARD });
-    if (typeof job.loadingMessageId === "number") {
-      await deleteTelegramMessage(job.chatId, job.loadingMessageId).catch(() => undefined);
-    }
-    return NextResponse.json({ ok: true });
-  } catch (error) {
-    if (deliveryConfirmed) {
-      return fail("Credit finalization is temporarily unavailable.", 503);
-    }
-    const current = await getPdfJob(jobId).catch(() => null);
-    if (current?.status === "cancelled") {
-      await finalizeCredit(job.requestId, false, "Cancelled by user").catch(() => undefined);
-      return NextResponse.json({ ok: true, cancelled: true });
-    }
-    await releasePdfJobResult(jobId);
-    return fail(error instanceof Error ? error.message : "Failed to deliver generated card.", 503);
-  }
+  });
 }
 

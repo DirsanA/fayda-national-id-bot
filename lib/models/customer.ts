@@ -115,8 +115,8 @@ export async function getCustomersCollection(): Promise<Collection<CustomerDocum
   return col;
 }
 
-const CUSTOMER_CACHE_TTL_MS = 5000;
-const MAX_CACHED_CUSTOMERS = 2000;
+const PREFERENCE_CACHE_TTL_MS = 30_000;
+const MAX_CACHED_PREFERENCES = 2000;
 const CUSTOMER_LOOKUP_PROJECTION = {
   telegramUserId: 1,
   telegramUsername: 1,
@@ -136,72 +136,140 @@ const CUSTOMER_LOOKUP_PROJECTION = {
   updatedAt: 1,
 };
 
-const customerCache = new Map<number, { doc: CustomerDocument | null; expires: number }>();
-const customerVersions = new Map<number, number>();
-const inFlightCustomerFinds = new Map<number, Promise<CustomerDocument | null>>();
-let customerCacheEpoch = 0;
+const BALANCE_SUMMARY_PROJECTION = {
+  telegramUserId: 1,
+  telegramUsername: 1,
+  balance: 1,
+  usedCount: 1,
+  pdfFreeTrialsGranted: 1,
+  pdfFreeTrialsUsed: 1,
+  pdfFreeTrialsRevoked: 1,
+  pdfFreeTrialsReserved: 1,
+  pdfCredits: 1,
+  pdfCreditsReserved: 1,
+  pdfSuccessfulExtractions: 1,
+};
 
-function bumpCustomerVersion(telegramUserId: number) {
-  if (customerVersions.size >= 10000 && !customerVersions.has(telegramUserId)) {
-    const oldest = customerVersions.keys().next().value;
-    if (oldest !== undefined) customerVersions.delete(oldest);
+type CustomerPreferences = {
+  cardTemplate?: CustomerDocument["cardTemplate"];
+  photoStyle?: CardPhotoStyle;
+};
+
+// Only non-sensitive visual preferences are cached.
+// Balances, PDF credits, transactions, and API keys are NEVER cached.
+const preferenceCache = new Map<number, { value: CustomerPreferences; expires: number }>();
+const inFlightPreferences = new Map<number, Promise<CustomerPreferences>>();
+
+function boundPreferenceCache(now: number) {
+  for (const [id, entry] of preferenceCache) {
+    if (now >= entry.expires) preferenceCache.delete(id);
   }
-  customerVersions.set(telegramUserId, (customerVersions.get(telegramUserId) || 0) + 1);
+  while (preferenceCache.size >= MAX_CACHED_PREFERENCES) {
+    const oldest = preferenceCache.keys().next().value;
+    if (oldest === undefined) break;
+    preferenceCache.delete(oldest);
+  }
 }
 
 export function invalidateCustomerCache(telegramUserId?: number) {
   if (telegramUserId !== undefined) {
-    customerCache.delete(telegramUserId);
-    bumpCustomerVersion(telegramUserId);
+    preferenceCache.delete(telegramUserId);
   } else {
-    customerCache.clear();
-    customerCacheEpoch++;
+    preferenceCache.clear();
   }
 }
 
-function boundCustomerCache(now: number) {
-  for (const [id, entry] of customerCache) {
-    if (now >= entry.expires) customerCache.delete(id);
-  }
-  while (customerCache.size >= MAX_CACHED_CUSTOMERS) {
-    const oldest = customerCache.keys().next().value;
-    if (oldest === undefined) break;
-    customerCache.delete(oldest);
-  }
-}
-
+/**
+ * Always reads authoritative customer state (including balances, PDF credits,
+ * and API keys) directly from MongoDB with minimal field projection.
+ */
 export async function findCustomerByTelegramId(
   telegramUserId: number
 ): Promise<CustomerDocument | null> {
-  const now = Date.now();
-  const cached = customerCache.get(telegramUserId);
-  if (cached && now < cached.expires) {
-    return cached.doc;
-  }
-  if (cached) customerCache.delete(telegramUserId);
+  const col = await getCustomersCollection();
+  return col.findOne({ telegramUserId }, { projection: CUSTOMER_LOOKUP_PROJECTION });
+}
 
-  const inflight = inFlightCustomerFinds.get(telegramUserId);
+/**
+ * Single authoritative MongoDB query returning both verification balance and
+ * PDF entitlement counts (eliminates the duplicate customers.findOne on /balance).
+ */
+export async function getAuthoritativeBalanceSummary(telegramUserId: number): Promise<{
+  customer: CustomerDocument | null;
+  pdfBalance: {
+    freeTrialsUsed: number;
+    freeTrialsGranted: number;
+    freeTrialsRemaining: number;
+    pdfCreditsAvailable: number;
+    totalAvailable: number;
+    pdfSuccessfulExtractions: number;
+  };
+}> {
+  const col = await getCustomersCollection();
+  const doc = await col.findOne({ telegramUserId }, { projection: BALANCE_SUMMARY_PROJECTION });
+  const freeTrialsGranted = doc?.pdfFreeTrialsGranted ?? 2;
+  const freeTrialsUsed = doc?.pdfFreeTrialsUsed ?? 0;
+  const freeTrialsReserved = doc?.pdfFreeTrialsReserved ?? 0;
+  const freeTrialsRevoked = doc?.pdfFreeTrialsRevoked ?? 0;
+  const pdfCredits = doc?.pdfCredits ?? 0;
+  const pdfCreditsReserved = doc?.pdfCreditsReserved ?? 0;
+  const freeTrialsRemaining = Math.max(
+    0,
+    freeTrialsGranted - freeTrialsUsed - freeTrialsReserved - freeTrialsRevoked
+  );
+  const pdfCreditsAvailable = Math.max(0, pdfCredits - pdfCreditsReserved);
+  return {
+    customer: doc,
+    pdfBalance: {
+      freeTrialsUsed,
+      freeTrialsGranted,
+      freeTrialsRemaining,
+      pdfCreditsAvailable,
+      totalAvailable: freeTrialsRemaining + pdfCreditsAvailable,
+      pdfSuccessfulExtractions: doc?.pdfSuccessfulExtractions ?? 0,
+    },
+  };
+}
+
+/**
+ * Cached lookup for non-sensitive UI preferences only (template & photo style).
+ * Uses bounded LRU-style eviction, 30s TTL, and single-flight deduplication.
+ */
+export async function getCustomerPreferences(
+  telegramUserId: number
+): Promise<CustomerPreferences> {
+  const now = Date.now();
+  const cached = preferenceCache.get(telegramUserId);
+  if (cached && now < cached.expires) {
+    return cached.value;
+  }
+  if (cached) preferenceCache.delete(telegramUserId);
+
+  const inflight = inFlightPreferences.get(telegramUserId);
   if (inflight) return inflight;
 
-  const startEpoch = customerCacheEpoch;
-  const startVersion = customerVersions.get(telegramUserId) || 0;
   const promise = (async () => {
     try {
       const col = await getCustomersCollection();
-      const doc = await col.findOne({ telegramUserId }, { projection: CUSTOMER_LOOKUP_PROJECTION });
-      if (
-        startEpoch === customerCacheEpoch &&
-        startVersion === (customerVersions.get(telegramUserId) || 0)
-      ) {
-        boundCustomerCache(Date.now());
-        customerCache.set(telegramUserId, { doc, expires: Date.now() + CUSTOMER_CACHE_TTL_MS });
-      }
-      return doc;
+      const doc = await col.findOne(
+        { telegramUserId },
+        { projection: { cardTemplate: 1, photoStyle: 1 } }
+      );
+      const value: CustomerPreferences = {
+        cardTemplate: doc?.cardTemplate,
+        photoStyle: doc?.photoStyle,
+      };
+      boundPreferenceCache(Date.now());
+      preferenceCache.set(telegramUserId, {
+        value,
+        expires: Date.now() + PREFERENCE_CACHE_TTL_MS,
+      });
+      return value;
     } finally {
-      inFlightCustomerFinds.delete(telegramUserId);
+      inFlightPreferences.delete(telegramUserId);
     }
   })();
-  inFlightCustomerFinds.set(telegramUserId, promise);
+  inFlightPreferences.set(telegramUserId, promise);
   return promise;
 }
 
