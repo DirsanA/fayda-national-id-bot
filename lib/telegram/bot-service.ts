@@ -23,6 +23,7 @@ import {
   detachActiveTelegramLoading,
   getActiveTelegramLoadingMessageIdAsync,
   hasActiveTelegramLoading,
+  isRechargeCommandText,
   runWithTelegramLoading,
   TELEGRAM_GENERIC_ERROR_MESSAGE,
   type TelegramLoadingSession,
@@ -159,48 +160,22 @@ function getPaymentConfig(): PaymentConfig {
   };
 }
 
-function buildRechargeInstructionsMessage(userId: number): string {
-  const config = getPaymentConfig();
-  const safeAdminUsername = config.adminUsername.replace(/[_*`\[\]]/g, "\\$&");
+const RECHARGE_INSTRUCTIONS_MESSAGE =
+  "⚠️ Recharge Your Account\n\n" +
+  "💳 Pricing: 1 Point = 10 Birr\n\n" +
+  "🏦 Official Payment Accounts:\n" +
+  "• Awash Bank: 01320836453300\n" +
+  "• Telebirr: 0917521765\n\n" +
+  "👤 Account Name: Yosef Girma Tufa\n\n" +
+  "📌 How to recharge:\n" +
+  "1. Transfer the amount you want to pay using one of the accounts above.\n" +
+  "2. Send your payment screenshot or PDF receipt directly into this chat.\n" +
+  "3. Include your Telegram User ID or transferred amount in the caption.\n\n" +
+  "👤 Admin Contact: @AIassiter\n\n" +
+  "⏳ Our team will manually verify your payment and credit your balance in the admin dashboard.";
 
-  if (!config.isConfigured) {
-    return (
-      "💳 *Account Recharge & Top‑up Instructions*\n\n" +
-      "⚠️ *Payment account details are currently being configured by administration.*\n\n" +
-      "Please contact our administrator directly to receive official payment details and pricing:\n\n" +
-      `👤 *Admin Contact:* @${safeAdminUsername}\n` +
-      `🆔 *Your Telegram User ID:* \`${userId}\`\n\n` +
-      "📋 *How to complete your recharge:*\n" +
-      `1. Send a message to @${safeAdminUsername} for payment details.\n` +
-      "2. Transfer your desired amount.\n" +
-      "3. Send your payment screenshot or PDF receipt directly into this chat anytime (you can include your paid amount in the caption).\n\n" +
-      "⏳ Our team will manually verify the payment and credit your balance in the admin dashboard."
-    );
-  }
-
-  const safeAccountHolder = config.accountHolder.replace(/[_*`\[\]]/g, "\\$&");
-  const safeRateInfo = config.rateInfo ? config.rateInfo.replace(/[_*`\[\]]/g, "\\$&") : "";
-
-  let msg =
-    "💳 *Account Recharge & Top‑up Instructions*\n\n" +
-    "🏦 *Official Payment Accounts:*\n" +
-    `• *${config.bankName.replace(/[_*`\[\]]/g, "\\$&")}:* \`${config.accountNumber}\` _(tap to copy)_\n` +
-    `• *Telebirr:* \`${config.telebirrNumber}\` _(tap to copy)_\n` +
-    `👤 *Account Name:* ${safeAccountHolder}\n\n`;
-
-  if (safeRateInfo) {
-    msg += `📌 *Pricing:* ${safeRateInfo}\n\n`;
-  }
-
-  msg +=
-    `🆔 *Your Telegram User ID:* \`${userId}\`\n\n` +
-    "📋 *How to complete your recharge:*\n" +
-    "1. Transfer the amount you want to pay using one of the accounts above.\n" +
-    "2. Send your payment screenshot or PDF receipt directly into this chat anytime (include your Telegram User ID or paid amount in the caption).\n\n" +
-    `👤 *Admin Contact (For support):* @${safeAdminUsername}\n\n` +
-    "⏳ Our team will manually verify the payment and credit your balance in the admin dashboard.";
-
-  return msg;
+function buildRechargeInstructionsMessage(): string {
+  return RECHARGE_INSTRUCTIONS_MESSAGE;
 }
 
 function buildAccountNotRegisteredMessage(userId: number): string {
@@ -217,10 +192,11 @@ function buildAccountNotRegisteredMessage(userId: number): string {
 }
 
 function buildInsufficientBalanceMessage(userId: number): string {
+  void userId;
   return (
     "⚠️ *Your points balance is 0.*\n\n" +
     "Please contact the administrator to recharge your points.\n\n" +
-    buildRechargeInstructionsMessage(userId)
+    buildRechargeInstructionsMessage()
   );
 }
 
@@ -242,10 +218,11 @@ async function lookupCustomerSafely(userId: number): Promise<
 }
 
 function buildInsufficientPdfBalanceMessage(userId: number): string {
+  void userId;
   return (
     "⚠️ *Insufficient PDF Balance*\n\n" +
     "Your available PDF generations are used up. To submit a payment receipt, tap *💳 Recharge (Upload Receipt)* first.\n\n" +
-    buildRechargeInstructionsMessage(userId)
+    buildRechargeInstructionsMessage()
   );
 }
 
@@ -1662,7 +1639,8 @@ async function handleTelegramUpdateInner(update: any) {
         incomingText === "❓ Help" ||
         incomingText === "/balance" ||
         incomingText === "💰 Balance" ||
-        incomingText === "💰 Check Balance");
+        incomingText === "💰 Check Balance" ||
+        isRechargeCommandText(incomingText));
     if (typeof incomingUserId === "number" && typeof incomingChatId === "number") {
       const localState = getSession(incomingUserId, incomingChatId).state;
       // Skip blocking session hydration on stateless read commands when local state is idle.
@@ -1939,13 +1917,15 @@ async function handleTelegramUpdateInner(update: any) {
     }
 
   if (currentSession.state === "SELECTING_TEMPLATE" || currentSession.state === "SELECTING_PHOTO_STYLE") {
-    await sendTelegramPlainMessage(
-      chatId,
-      currentSession.state === "SELECTING_TEMPLATE"
-        ? "Please choose a template using the buttons above, or send cancel to stop."
-        : "Please choose Color or Dark using the buttons above, or send cancel to stop."
-    );
-    return;
+    if (!isRechargeCommandText(message.text)) {
+      await sendTelegramPlainMessage(
+        chatId,
+        currentSession.state === "SELECTING_TEMPLATE"
+          ? "Please choose a template using the buttons above, or send cancel to stop."
+          : "Please choose Color or Dark using the buttons above, or send cancel to stop."
+      );
+      return;
+    }
   }
 
   if (currentSession.state === "WAITING_FOR_PDF" && (message.document || message.photo)) {
@@ -1979,18 +1959,12 @@ async function handleTelegramUpdateInner(update: any) {
   }
 
     // Handle Global Recharge Command anytime (works from any screen/session state)
-    const isRechargeCommand =
-    text === "💳 Recharge (Upload Receipt)" ||
-    text === "💳 Recharge" ||
-    text.toLowerCase() === "/recharge" ||
-    text.toLowerCase() === "/topup" ||
-    text.toLowerCase().includes("recharge");
+    const isRechargeCommand = isRechargeCommandText(text);
 
     if (isRechargeCommand) {
     clearSessionData(userId);
     releaseUserLock(userId);
-    const rechargeMsg = buildRechargeInstructionsMessage(userId);
-    await sendTelegramMessage(chatId, rechargeMsg, {
+    await sendTelegramPlainMessage(chatId, RECHARGE_INSTRUCTIONS_MESSAGE, {
       reply_markup: MAIN_MENU_KEYBOARD,
     });
     return;

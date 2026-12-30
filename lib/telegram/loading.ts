@@ -56,13 +56,36 @@ export function isStartOrRestartCommand(update: any): boolean {
   return /^\/(start|restart)(?:@[a-z0-9_]+)?$/i.test(text);
 }
 
+export function isRechargeCommandText(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const text = raw.trim();
+  const lower = text.toLowerCase();
+  return (
+    text === "💳 Recharge (Upload Receipt)" ||
+    text === "💳 Recharge" ||
+    /^\/(recharge|topup)(?:@[a-z0-9_]+)?$/.test(lower) ||
+    lower.includes("recharge")
+  );
+}
+
+export function isRechargeUpdate(update: any): boolean {
+  if (!update || update.callback_query) return false;
+  const message = update.message || update.edited_message;
+  if (!message || message.document || (Array.isArray(message.photo) && message.photo.length > 0)) {
+    return false;
+  }
+  return isRechargeCommandText(message.text);
+}
+
 /**
  * Returns the delay before displaying the loading indicator.
- * Always 0ms so every valid Telegram menu touch / command shows the loading
- * indicator immediately in parallel with DB/API work (non-blocking).
+ * Always 0ms for normal menu touches / commands so the loading indicator
+ * appears immediately in parallel with DB/API work (non-blocking).
+ * Recharge responses are hardcoded and require no DB lookup, so deferring
+ * briefly sends the message in a single API call without loading/edit churn.
  */
 export function getLoadingDelayMsForUpdate(update: any): number {
-  void update;
+  if (isRechargeUpdate(update)) return 500;
   return 0;
 }
 
