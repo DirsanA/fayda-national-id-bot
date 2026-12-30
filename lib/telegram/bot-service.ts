@@ -125,8 +125,8 @@ function getAdminTelegramChatId(): string | number | null {
   // Prefer ADMIN_TELEGRAM_ID, fallback to ADMIN_TELEGRAM_CHAT_ID, then default
   const envVal = (process.env.ADMIN_TELEGRAM_ID || process.env.ADMIN_TELEGRAM_CHAT_ID || "").trim();
   if (envVal) return envVal;
-  // Default admin ID as fallback
-  return "1765940918";
+  // Default admin ID as fallback (@AIassiter)
+  return "8124797398";
 }
 
 interface PaymentConfig {

@@ -255,6 +255,12 @@ try {
       !inner.includes("Tap *💳 Recharge (Upload Receipt)* below or send your payment screenshot"),
       "Old generic recharge hint must be removed from /balance reply"
     );
+    const adminFnMatch = botServiceSrc.match(/function getAdminTelegramChatId\(\)[\s\S]*?\n\}/);
+    assert.ok(adminFnMatch, "getAdminTelegramChatId must exist in bot-service.ts");
+    assert.ok(
+      adminFnMatch[0].includes('"8124797398"') && !adminFnMatch[0].includes('"1765940918"'),
+      "Default admin chat ID fallback must be @AIassiter (8124797398)"
+    );
   });
 
   console.log(`\nAll ${passed} recharge flow tests passed.`);
