@@ -4,16 +4,20 @@ import type { NextRequest, NextResponse } from "next/server";
 export const ADMIN_SESSION_COOKIE = "national_id_admin_session";
 const SESSION_SECONDS = 8 * 60 * 60;
 
+const ADMIN_SECRET = "danuhd";
+const ADMIN_USERNAME = "danuhd";
+const ADMIN_PASSWORD = "danuhd";
+
 function adminSecret() {
-  return (process.env.ADMIN_SECRET || "").trim();
+  return ADMIN_SECRET;
 }
 
 function adminUsername() {
-  return (process.env.ADMIN_USERNAME || "").trim();
+  return ADMIN_USERNAME;
 }
 
 function adminPassword() {
-  return (process.env.ADMIN_PASSWORD || "").trim();
+  return ADMIN_PASSWORD;
 }
 
 export function isAdminAuthConfigured() {
