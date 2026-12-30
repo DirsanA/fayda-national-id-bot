@@ -245,6 +245,16 @@ try {
       !buildMatch[0].includes("getPaymentConfig") && !buildMatch[0].includes("findCustomerByTelegramId"),
       "buildRechargeInstructionsMessage must not fetch dynamic payment or DB config"
     );
+    const balanceStart = inner.indexOf("if (remainingVerifications <= 0)");
+    const balanceBlock = inner.slice(balanceStart, balanceStart + 250);
+    assert.ok(
+      balanceBlock.includes("buildInsufficientBalanceMessage(userId)"),
+      "Zero-balance reply in /balance must include the hardcoded recharge message"
+    );
+    assert.ok(
+      !inner.includes("Tap *💳 Recharge (Upload Receipt)* below or send your payment screenshot"),
+      "Old generic recharge hint must be removed from /balance reply"
+    );
   });
 
   console.log(`\nAll ${passed} recharge flow tests passed.`);

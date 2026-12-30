@@ -2136,11 +2136,7 @@ async function handleTelegramUpdateInner(update: any) {
       `• *Successful PDF generations / በተሳካ ሁኔታ የተፈጠሩ PDF ሰነዶች:* ${pdfBalance.pdfSuccessfulExtractions}`;
 
     if (remainingVerifications <= 0) {
-      balanceMsg +=
-        `\n\n⚠️ *Your points balance is 0.*\n` +
-        `Please contact the administrator to recharge your points.\n\n` +
-        `💳 *How to Recharge:*\n` +
-        `Tap *💳 Recharge (Upload Receipt)* below or send your payment screenshot directly into this chat anytime!`;
+      balanceMsg += `\n\n${buildInsufficientBalanceMessage(userId)}`;
     } else {
       balanceMsg += `\n✅ *Ready to print!* Tap *🪪 Print ID Card* to begin verification.`;
     }
