@@ -119,13 +119,15 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: true, progress: stage, unchanged: true });
       }
 
-      await recordPdfJobProgress({
-        jobId: job._id,
-        progressStage: effectiveStage,
-        progressOcrUsed: ocrUsed,
-        lastProgressText: text,
-      }).catch(() => undefined);
-      await editTelegramMessage(job.chatId, job.loadingMessageId, text).catch(() => undefined);
+      await Promise.allSettled([
+        recordPdfJobProgress({
+          jobId: job._id,
+          progressStage: effectiveStage,
+          progressOcrUsed: ocrUsed,
+          lastProgressText: text,
+        }),
+        editTelegramMessage(job.chatId, job.loadingMessageId, text),
+      ]);
       return NextResponse.json({ ok: true, progress: stage });
     }
 

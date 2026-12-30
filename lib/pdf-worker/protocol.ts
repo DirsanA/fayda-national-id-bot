@@ -93,9 +93,12 @@ export function formatPdfProgressMessage(
   }
   lines.push("");
 
-  for (let i = 0; i < PDF_PROGRESS_STAGES.length; i++) {
+  // Reveal stages cumulatively: completed stages (✅), current stage (🔄),
+  // and keep future stages hidden until they actually begin.
+  const maxVisibleIndex = activeIndex >= 0 ? activeIndex : 0;
+  for (let i = 0; i <= maxVisibleIndex; i++) {
     const step = PDF_PROGRESS_STAGES[i];
-    const icon = i <= completedThrough ? "✅" : i === activeIndex ? "⏳" : "⬜";
+    const icon = i <= completedThrough ? "✅" : "🔄";
     lines.push(`${icon} ${step.label}`);
     if (i === 1 && ocrUsed) {
       lines.push(
