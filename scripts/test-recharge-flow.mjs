@@ -258,8 +258,12 @@ try {
     const adminFnMatch = botServiceSrc.match(/function getAdminTelegramChatId\(\)[\s\S]*?\n\}/);
     assert.ok(adminFnMatch, "getAdminTelegramChatId must exist in bot-service.ts");
     assert.ok(
-      adminFnMatch[0].includes('"8124797398"') && !adminFnMatch[0].includes('"1765940918"'),
-      "Default admin chat ID fallback must be @AIassiter (8124797398)"
+      botServiceSrc.includes('const ADMIN_TELEGRAM_CHAT_ID = "8124797398";') &&
+        botServiceSrc.includes('const ADMIN_TELEGRAM_USERNAME = "AIassiter";') &&
+        adminFnMatch[0].includes("return ADMIN_TELEGRAM_CHAT_ID;") &&
+        !adminFnMatch[0].includes("process.env") &&
+        !botServiceSrc.includes("process.env.ADMIN_TELEGRAM_USERNAME"),
+      "Admin chat ID (8124797398) and username (AIassiter) must be hardcoded without reading env vars"
     );
   });
 

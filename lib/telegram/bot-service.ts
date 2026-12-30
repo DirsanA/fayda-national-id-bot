@@ -121,12 +121,12 @@ function getDefaultFaydaApiKey(): string {
   return key;
 }
 
+const ADMIN_TELEGRAM_CHAT_ID = "8124797398";
+const ADMIN_TELEGRAM_USERNAME = "AIassiter";
+
 function getAdminTelegramChatId(): string | number | null {
-  // Prefer ADMIN_TELEGRAM_ID, fallback to ADMIN_TELEGRAM_CHAT_ID, then default
-  const envVal = (process.env.ADMIN_TELEGRAM_ID || process.env.ADMIN_TELEGRAM_CHAT_ID || "").trim();
-  if (envVal) return envVal;
-  // Default admin ID as fallback (@AIassiter)
-  return "8124797398";
+  // Hardcoded admin destination (@AIassiter)
+  return ADMIN_TELEGRAM_CHAT_ID;
 }
 
 interface PaymentConfig {
@@ -145,7 +145,7 @@ function getPaymentConfig(): PaymentConfig {
   const telebirrNumber = (process.env.PAYMENT_TELEBIRR_NUMBER || "").trim();
   const accountHolder = (process.env.PAYMENT_ACCOUNT_HOLDER || process.env.PAYMENT_ACCOUNT_NAME || "").trim();
   const rateInfo = (process.env.PAYMENT_RATE_INFO || process.env.PAYMENT_RATE || "").trim();
-  const adminUsername = (process.env.ADMIN_TELEGRAM_USERNAME || "AIassiter").trim().replace(/^@/, "");
+  const adminUsername = ADMIN_TELEGRAM_USERNAME;
 
   const isConfigured = Boolean(bankName && accountNumber && telebirrNumber && accountHolder);
 
@@ -179,8 +179,7 @@ function buildRechargeInstructionsMessage(): string {
 }
 
 function buildAccountNotRegisteredMessage(userId: number): string {
-  const config = getPaymentConfig();
-  const safeAdminUsername = (config.adminUsername || "AIassiter").replace(/[_*`\[\]]/g, "\\$&");
+  const safeAdminUsername = ADMIN_TELEGRAM_USERNAME.replace(/[_*`\[\]]/g, "\\$&");
   return (
     `⚠️ *Account Not Registered*\n\n` +
     `Your Telegram account is not yet registered in our verification system.\n\n` +
