@@ -984,7 +984,7 @@ async function renderAndDeliverVerifiedCard(
       chatId,
       combinedBuf,
       buildVerifiedCardFilename(idData),
-      `🪪 *Ethiopian National ID Card (Front & Back)*\n👤 *${idData.fullNameEnglish}* (${idData.fullNameAmharic})\nFIN: \`${idData.finNumber || "N/A"}\`\n\n✅ _High-resolution (300 DPI) print-ready file. Zero document margins._`
+      `FIN: \`${idData.finNumber || "N/A"}\``
     );
 
     if (!docRes?.ok) {
@@ -1004,7 +1004,7 @@ async function renderAndDeliverVerifiedCard(
     if (isStillActive()) clearSessionData(userId);
     await sendTelegramMessage(
       chatId,
-      `🎉 *All done!* Your ID card has been delivered.\n💰 Remaining verifications: *${remainingPoints}*\n\nTap *🪪 Print ID Card* if you need to verify another ID.`,
+      `💰 Remaining verifications: *${remainingPoints}*`,
       { reply_markup: MAIN_MENU_KEYBOARD }
     );
   } catch (error) {
