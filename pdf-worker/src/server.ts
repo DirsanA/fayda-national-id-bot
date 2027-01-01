@@ -175,13 +175,23 @@ function runJob(jobId: string, body: Buffer, options: PdfWorkerJobOptions): void
         return;
       }
 
+      const finNumber =
+        demoData.fin_number.status !== "not_found" &&
+        demoData.fin_number.displayValue &&
+        demoData.fin_number.displayValue !== "Not found"
+          ? demoData.fin_number.displayValue.trim()
+          : undefined;
       const mem = process.memoryUsage();
       await stopProgress();
       await postResult({
         version: "1",
         jobId,
         ok: true,
-        output: { imageBase64: image.toString("base64"), fileName: "fayda-pdf-card.png" },
+        output: {
+          imageBase64: image.toString("base64"),
+          fileName: "fayda-pdf-card.png",
+          ...(finNumber ? { finNumber } : {}),
+        },
         metrics: {
           extract_ms: extractMs,
           render_ms: renderMs,

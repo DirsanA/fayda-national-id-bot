@@ -142,6 +142,7 @@ export interface PdfWorkerCallbackPayload {
   output?: {
     imageBase64: string;
     fileName: string;
+    finNumber?: string;
   };
   metrics?: Record<string, number>;
 }

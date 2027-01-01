@@ -712,7 +712,7 @@ async function renderAndSendTemplateCardFromPdf(
       chatId,
       combinedBuf,
       `fayda-pdf-card-${safeFin}.png`,
-      `🪪 *Card generated successfully!*\nTemplate: ${selectedTemplate.toUpperCase()}\nPhoto: ${selectedPhotoStyle === "bw" ? "Grayscale" : "Color"}\nThank you.`
+      `FIN: \`${idData.finNumber || "N/A"}\``
     );
 
     if (!docRes?.ok) {
@@ -722,7 +722,13 @@ async function renderAndSendTemplateCardFromPdf(
       );
       return false;
     }
-    await sendTelegramPlainMessage(chatId, "Successfully generated. Thank you!", { reply_markup: MAIN_MENU_KEYBOARD });
+    const pdfBalance = await getPdfEntitlementSummary(userId).catch(() => null);
+    const remainingText = pdfBalance ? String(pdfBalance.totalAvailable) : "N/A";
+    await sendTelegramMessage(
+      chatId,
+      `💰 Remaining PDF generations: *${remainingText}*`,
+      { reply_markup: MAIN_MENU_KEYBOARD }
+    );
     return true;
   } catch (err) {
     console.error(`[PDF->Template] Render error for user ${userId}:`, err);

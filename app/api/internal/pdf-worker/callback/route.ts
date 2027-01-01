@@ -7,7 +7,10 @@ import {
   recordPdfJobProgress,
   releasePdfJobResult,
 } from "@/lib/models/pdf-job";
-import { finalizePdfEntitlement as finalizeCredit } from "@/lib/models/pdf-credits";
+import {
+  finalizePdfEntitlement as finalizeCredit,
+  getPdfEntitlementSummary,
+} from "@/lib/models/pdf-credits";
 import { clearSessionData, getSession, releaseUserLock } from "@/lib/telegram/session-store";
 import { releaseTelegramPdfSession } from "@/lib/models/telegram-session";
 import {
@@ -16,7 +19,7 @@ import {
   editTelegramMessage,
   replaceOrDeleteTelegramLoadingMessage,
   sendTelegramDocument,
-  sendTelegramPlainMessage,
+  sendTelegramMessage,
 } from "@/lib/telegram/telegram-api";
 import {
   PDF_PROGRESS_STAGE_ORDER,
@@ -197,7 +200,7 @@ export async function POST(req: NextRequest) {
         job.chatId,
         image,
         payload.output?.fileName || "fayda-pdf-card.png",
-        "🪪 *Card generated successfully!*\nThank you."
+        `FIN: \`${payload.output?.finNumber || "N/A"}\``
       );
       image.fill(0);
       if (!delivery?.ok) throw new Error("Telegram rejected the generated card.");
@@ -211,7 +214,13 @@ export async function POST(req: NextRequest) {
       await finalizeCredit(job.requestId, true);
       await completePdfJob({ jobId, ok: true, metrics: payload.metrics });
       await releasePdfSession(job);
-      await sendTelegramPlainMessage(job.chatId, "Successfully generated. Thank you!", { reply_markup: MAIN_MENU_KEYBOARD });
+      const pdfBalance = await getPdfEntitlementSummary(job.telegramUserId).catch(() => null);
+      const remainingText = pdfBalance ? String(pdfBalance.totalAvailable) : "N/A";
+      await sendTelegramMessage(
+        job.chatId,
+        `💰 Remaining PDF generations: *${remainingText}*`,
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
       if (typeof job.loadingMessageId === "number") {
         await deleteTelegramMessage(job.chatId, job.loadingMessageId).catch(() => undefined);
       }
