@@ -1165,6 +1165,9 @@ async function startCardSetupFlow(
       cardTemplate: savedTemplate,
       photoStyle: savedPhotoStyle,
     });
+    // Ensure MongoDB holds WAITING_FOR_PDF / WAITING_FOR_FAN before prompting,
+    // so an immediate upload hitting another serverless instance is never misrouted.
+    await flushSessionPersistence(userId);
     const savedLabel = formatSavedPreferencesLabel(savedTemplate, savedPhotoStyle);
     const prompt =
       flow === "print"
@@ -1181,6 +1184,7 @@ async function startCardSetupFlow(
       setupFlow: flow,
       cardTemplate: savedTemplate,
     });
+    await flushSessionPersistence(userId);
     try {
       await updateActiveTelegramLoading(
         chatId,
@@ -1206,6 +1210,7 @@ async function startCardSetupFlow(
     setupFlow: flow,
     ...(savedPhotoStyle ? { photoStyle: savedPhotoStyle } : {}),
   });
+  await flushSessionPersistence(userId);
 
   try {
     await updateActiveTelegramLoading(
@@ -1722,9 +1727,21 @@ async function handleTelegramUpdateInner(update: any) {
         isRechargeCommandText(incomingText));
     if (typeof incomingUserId === "number" && typeof incomingChatId === "number") {
       const localState = getSession(incomingUserId, incomingChatId).state;
+      const hasAttachment = Boolean(incoming?.document || (Array.isArray(incoming?.photo) && incoming.photo.length > 0));
+      // Always refresh session from MongoDB on attachments if this instance does not
+      // already know the user is in a PDF state, so a stale cached IDLE session can
+      // never misroute a PDF upload to the payment-receipt forwarder.
+      const forceHydrate =
+        hasAttachment && localState !== "WAITING_FOR_PDF" && localState !== "PROCESSING_PDF";
       // Skip blocking session hydration on stateless read commands when local state is idle.
-      if (!isStatelessReadCmd || localState === "PROCESSING_PDF" || localState === "SELECTING_TEMPLATE" || localState === "SELECTING_PHOTO_STYLE") {
-        await hydrateSession(incomingUserId, incomingChatId);
+      if (
+        forceHydrate ||
+        !isStatelessReadCmd ||
+        localState === "PROCESSING_PDF" ||
+        localState === "SELECTING_TEMPLATE" ||
+        localState === "SELECTING_PHOTO_STYLE"
+      ) {
+        await hydrateSession(incomingUserId, incomingChatId, forceHydrate ? { force: true } : undefined);
       }
     }
 
@@ -2091,6 +2108,7 @@ async function handleTelegramUpdateInner(update: any) {
       // Preserve extraction intent for the next attachment so an attempted
       // generation cannot fall through to the global payment-receipt handler.
       updateSession(userId, { state: "WAITING_FOR_PDF", chatId });
+      await flushSessionPersistence(userId);
       await sendTelegramMessage(
         chatId,
         buildInsufficientPdfBalanceMessage(userId),

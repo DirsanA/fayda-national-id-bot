@@ -232,10 +232,15 @@ export async function flushSessionPersistence(userId: number): Promise<void> {
   }
 }
 
-export async function hydrateSession(userId: number, chatId: number): Promise<UserSession> {
+export async function hydrateSession(
+  userId: number,
+  chatId: number,
+  options?: { force?: boolean }
+): Promise<UserSession> {
   const now = Date.now();
   const local = inMemorySessions.get(userId);
   if (
+    !options?.force &&
     local &&
     now - local.updatedAt <= SESSION_TTL_MS &&
     now - (lastRemoteSyncAt.get(userId) || 0) < remoteSyncTtlForState(local.state)
@@ -249,17 +254,28 @@ export async function hydrateSession(userId: number, chatId: number): Promise<Us
 
   const run = (async () => {
     try {
-      const latestLocal = inMemorySessions.get(userId);
+      const localBefore = inMemorySessions.get(userId)?.updatedAt ?? 0;
       const remote = await loadTelegramSession(userId);
+      const latestLocal = inMemorySessions.get(userId);
       lastRemoteSyncAt.set(userId, Date.now());
-      if (latestLocal && (!remote || latestLocal.updatedAt >= remote.updatedAt)) {
-        return latestLocal;
-      }
-      if (remote && Date.now() - remote.updatedAt <= SESSION_TTL_MS) {
-        const hydrated = { ...remote, chatId, updatedAt: Date.now() };
+      const remoteValid = Boolean(remote && Date.now() - remote.updatedAt <= SESSION_TTL_MS);
+      const changedLocallyDuringRead = Boolean(latestLocal && latestLocal.updatedAt > localBefore);
+      if (
+        remoteValid &&
+        remote &&
+        ((options?.force && !changedLocallyDuringRead) ||
+          !latestLocal ||
+          remote.updatedAt > latestLocal.updatedAt)
+      ) {
+        // Preserve remote.updatedAt so a hydrated stale copy never looks newer
+        // than a subsequent write made on another serverless instance.
+        const hydrated = { ...remote, chatId };
         inMemorySessions.set(userId, hydrated);
         boundSessionCaches();
         return hydrated;
+      }
+      if (latestLocal && (!remote || latestLocal.updatedAt >= remote.updatedAt)) {
+        return latestLocal;
       }
     } catch {
       // Local memory/file fallback keeps development usable if MongoDB is down.
@@ -370,7 +386,9 @@ export function updateSession(userId: number, partial: Partial<UserSession>): Us
   const updated: UserSession = {
     ...current,
     ...partial,
-    updatedAt: Date.now(),
+    // Keep updatedAt strictly monotonic so back-to-back state transitions in the
+    // same millisecond (e.g. clearSessionData -> updateSession) never tie.
+    updatedAt: Math.max(Date.now(), (current.updatedAt || 0) + 1),
   };
 
   inMemorySessions.set(userId, updated);
@@ -412,7 +430,7 @@ export function clearSessionData(userId: number) {
     delete session.pendingVerifiedIdData;
     delete session.pendingDemoCard;
     delete session.editingDemoField;
-    session.updatedAt = Date.now();
+    session.updatedAt = Math.max(Date.now(), (session.updatedAt || 0) + 1);
     queuePersistentSession(session);
     void saveSessionsNow();
   }
