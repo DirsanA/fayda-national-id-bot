@@ -918,6 +918,17 @@ function isGlobalCancelCommand(raw: unknown): boolean {
   );
 }
 
+function buildVerifiedCardFilename(idData: EthiopianIdData): string {
+  const fallback = `fayda-id-card-${idData.finNumber || "card"}.png`;
+  const rawName = (idData.fullNameEnglish || idData.fullNameAmharic || "").trim();
+  const safeName = rawName
+    .replace(/[<>:"/\\|?*\p{Cc}]/gu, " ")
+    .replace(/\s+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^[._]+|[._]+$/g, "");
+  return safeName ? `${safeName}.png` : fallback;
+}
+
 async function renderAndDeliverVerifiedCard(
   userId: number,
   chatId: number,
@@ -978,7 +989,7 @@ async function renderAndDeliverVerifiedCard(
     const docRes = await sendTelegramDocument(
       chatId,
       combinedBuf,
-      `fayda-id-card-${idData.finNumber || "card"}.png`,
+      buildVerifiedCardFilename(idData),
       `🪪 *Ethiopian National ID Card (Front & Back)*\n👤 *${idData.fullNameEnglish}* (${idData.fullNameAmharic})\nFIN: \`${idData.finNumber || "N/A"}\`\n\n✅ _High-resolution (300 DPI) print-ready file. Zero document margins._`
     );
 
