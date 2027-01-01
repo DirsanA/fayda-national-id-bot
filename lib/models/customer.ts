@@ -158,7 +158,18 @@ type CustomerPreferences = {
 // Only non-sensitive visual preferences are cached.
 // Balances, PDF credits, transactions, and API keys are NEVER cached.
 const preferenceCache = new Map<number, { value: CustomerPreferences; expires: number }>();
+const preferenceCacheVersions = new Map<number, number>();
 const inFlightPreferences = new Map<number, Promise<CustomerPreferences>>();
+
+function bumpPreferenceCacheVersion(telegramUserId?: number) {
+  if (telegramUserId !== undefined) {
+    preferenceCacheVersions.set(telegramUserId, (preferenceCacheVersions.get(telegramUserId) ?? 0) + 1);
+  } else {
+    for (const id of new Set([...preferenceCache.keys(), ...inFlightPreferences.keys(), ...preferenceCacheVersions.keys()])) {
+      preferenceCacheVersions.set(id, (preferenceCacheVersions.get(id) ?? 0) + 1);
+    }
+  }
+}
 
 function boundPreferenceCache(now: number) {
   for (const [id, entry] of preferenceCache) {
@@ -172,10 +183,13 @@ function boundPreferenceCache(now: number) {
 }
 
 export function invalidateCustomerCache(telegramUserId?: number) {
+  bumpPreferenceCacheVersion(telegramUserId);
   if (telegramUserId !== undefined) {
     preferenceCache.delete(telegramUserId);
+    inFlightPreferences.delete(telegramUserId);
   } else {
     preferenceCache.clear();
+    inFlightPreferences.clear();
   }
 }
 
@@ -252,28 +266,36 @@ export async function getCustomerPreferences(
     if (inflight) return inflight;
   }
 
-  const promise = (async () => {
-    try {
-      const col = await getCustomersCollection();
-      const doc = await col.findOne(
-        { telegramUserId },
-        { projection: { cardTemplate: 1, photoStyle: 1 } }
-      );
-      const value: CustomerPreferences = {
-        cardTemplate: doc?.cardTemplate,
-        photoStyle: doc?.photoStyle,
-      };
+  const requestVersion = preferenceCacheVersions.get(telegramUserId) ?? 0;
+  const promise: Promise<CustomerPreferences> = (async () => {
+    const col = await getCustomersCollection();
+    const doc = await col.findOne(
+      { telegramUserId },
+      { projection: { cardTemplate: 1, photoStyle: 1 } }
+    );
+    const value: CustomerPreferences = {
+      cardTemplate: doc?.cardTemplate,
+      photoStyle: doc?.photoStyle,
+    };
+    // Do not re-populate the cache if an invalidation occurred while this read was in flight.
+    if ((preferenceCacheVersions.get(telegramUserId) ?? 0) === requestVersion) {
       boundPreferenceCache(Date.now());
       preferenceCache.set(telegramUserId, {
         value,
         expires: Date.now() + PREFERENCE_CACHE_TTL_MS,
       });
-      return value;
-    } finally {
-      if (!fresh) inFlightPreferences.delete(telegramUserId);
     }
+    return value;
   })();
-  if (!fresh) inFlightPreferences.set(telegramUserId, promise);
+  if (!fresh) {
+    inFlightPreferences.set(telegramUserId, promise);
+    const cleanupInFlight = () => {
+      if (inFlightPreferences.get(telegramUserId) === promise) {
+        inFlightPreferences.delete(telegramUserId);
+      }
+    };
+    void promise.then(cleanupInFlight, cleanupInFlight);
+  }
   return promise;
 }
 

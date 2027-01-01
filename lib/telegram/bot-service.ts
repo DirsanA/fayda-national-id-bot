@@ -454,8 +454,8 @@ async function handlePdfExtractionUpload(
     const session = getSession(userId, chatId);
     const prefs = await getCustomerPreferences(userId, { fresh: true }).catch(() => ({ cardTemplate: undefined, photoStyle: undefined }));
     const workerOptions: PdfWorkerJobOptions = {
-      templateId: (session.cardTemplate || prefs.cardTemplate || "template1") as PdfWorkerJobOptions["templateId"],
-      photoStyle: (session.photoStyle || prefs.photoStyle || "color") as PdfWorkerJobOptions["photoStyle"],
+      templateId: (prefs.cardTemplate || session.cardTemplate || "template1") as PdfWorkerJobOptions["templateId"],
+      photoStyle: (prefs.photoStyle || session.photoStyle || "color") as PdfWorkerJobOptions["photoStyle"],
     };
     const token = getBotToken();
     const downloadStartedAt = performance.now();
@@ -673,9 +673,9 @@ async function renderAndSendTemplateCardFromPdf(
     const customerRecord = await findCustomerByTelegramId(userId).catch(() => null);
     const session = getSession(userId, chatId);
     const selectedTemplate: CardTemplateId =
-      session.cardTemplate || customerRecord?.cardTemplate || "template1";
+      customerRecord?.cardTemplate || session.cardTemplate || "template1";
     const selectedPhotoStyle: BotPhotoStyle =
-      session.photoStyle || customerRecord?.photoStyle || "color";
+      customerRecord?.photoStyle || session.photoStyle || "color";
 
     const media = getPendingDemoMedia(userId);
     const fullData: DemoCardData = {
@@ -937,18 +937,12 @@ async function renderAndDeliverVerifiedCard(
   options?: { skipStatusMessage?: boolean }
 ): Promise<void> {
   const session = getSession(userId, chatId);
-  let selectedTemplate: CardTemplateId | undefined = session.cardTemplate;
-  let selectedPhotoStyle: BotPhotoStyle | undefined = session.photoStyle;
-  if (!selectedTemplate || !selectedPhotoStyle) {
-    const prefs = await getCustomerPreferences(userId, { fresh: true }).catch(() => ({
-      cardTemplate: undefined,
-      photoStyle: undefined,
-    }));
-    selectedTemplate = selectedTemplate || prefs.cardTemplate;
-    selectedPhotoStyle = selectedPhotoStyle || prefs.photoStyle;
-  }
-  const effectiveTemplate: CardTemplateId = selectedTemplate || "template1";
-  const effectivePhotoStyle: BotPhotoStyle = selectedPhotoStyle || "color";
+  const prefs = await getCustomerPreferences(userId, { fresh: true }).catch(() => ({
+    cardTemplate: undefined,
+    photoStyle: undefined,
+  }));
+  const effectiveTemplate: CardTemplateId = prefs.cardTemplate || session.cardTemplate || "template1";
+  const effectivePhotoStyle: BotPhotoStyle = prefs.photoStyle || session.photoStyle || "color";
   const isStillActive = () => {
     if (!generationId) return true;
     const latest = getSession(userId, chatId);
@@ -1128,22 +1122,91 @@ async function sendOtpForPrintFlow(
   }
 }
 
+function formatSavedPreferencesLabel(
+  cardTemplate: CardTemplateId,
+  photoStyle: BotPhotoStyle
+): string {
+  const templateLabel = cardTemplate.replace("template", "Template ");
+  const styleLabel = photoStyle === "bw" ? "Dark" : "Color";
+  return `${templateLabel}, ${styleLabel}`;
+}
+
 async function startCardSetupFlow(
   userId: number,
   chatId: number,
-  flow: "print" | "pdf"
+  flow: "print" | "pdf",
+  knownPreferences?: { cardTemplate?: CardTemplateId; photoStyle?: BotPhotoStyle }
 ) {
+  const existingSession = getSession(userId, chatId);
+  const prefs =
+    knownPreferences ??
+    (await getCustomerPreferences(userId, { fresh: true }).catch(() => ({
+      cardTemplate: undefined,
+      photoStyle: undefined,
+    })));
+  const savedTemplate = prefs.cardTemplate || existingSession.cardTemplate;
+  const savedPhotoStyle = prefs.photoStyle || existingSession.photoStyle;
+
   clearSessionData(userId);
+
+  // Reuse persisted preferences automatically instead of re-prompting every time.
+  if (savedTemplate && savedPhotoStyle) {
+    const nextState = flow === "print" ? "WAITING_FOR_FAN" : "WAITING_FOR_PDF";
+    updateSession(userId, {
+      state: nextState,
+      chatId,
+      setupFlow: flow,
+      cardTemplate: savedTemplate,
+      photoStyle: savedPhotoStyle,
+    });
+    const savedLabel = formatSavedPreferencesLabel(savedTemplate, savedPhotoStyle);
+    const prompt =
+      flow === "print"
+        ? `✅ Using saved preferences (${savedLabel}).\n\nEnter your 16-digit Fayda FAN number.\n\nYou can change these anytime using 🎨 Card Template or 🎨 Dark / Color.`
+        : `✅ Using saved preferences (${savedLabel}).\n\nNow upload the PDF document.\n\nYou can change these anytime using 🎨 Card Template or 🎨 Dark / Color.`;
+    await sendTelegramPlainMessage(chatId, prompt, { reply_markup: MAIN_MENU_KEYBOARD });
+    return;
+  }
+
+  if (savedTemplate && !savedPhotoStyle) {
+    updateSession(userId, {
+      state: "SELECTING_PHOTO_STYLE",
+      chatId,
+      setupFlow: flow,
+      cardTemplate: savedTemplate,
+    });
+    try {
+      await updateActiveTelegramLoading(
+        chatId,
+        "Please choose Dark or Color to finish saving your preferences.",
+        { action: "upload_photo", keepMessage: true }
+      );
+      await sendPhotoStylePreviewSelection(chatId);
+    } catch (error) {
+      clearSessionData(userId);
+      console.error(`[Telegram card setup] Photo style selection failed for user ${userId}:`, error);
+      await sendTelegramPlainMessage(
+        chatId,
+        "⚠️ Photo style selection is temporarily unavailable. Please try again.",
+        { reply_markup: MAIN_MENU_KEYBOARD }
+      );
+    }
+    return;
+  }
+
   updateSession(userId, {
     state: "SELECTING_TEMPLATE",
     chatId,
     setupFlow: flow,
+    ...(savedPhotoStyle ? { photoStyle: savedPhotoStyle } : {}),
   });
 
   try {
     await updateActiveTelegramLoading(
       chatId,
-      "Step 1 of 2: Please choose your card template. You will choose Dark/Color next.",
+      savedPhotoStyle
+        ? "Please choose your card template to finish saving your preferences."
+        : "Step 1 of 2: Please choose your card template. You will choose Dark/Color next.",
       { action: "upload_photo", keepMessage: true }
     );
     await sendTemplatePreviewSelection(chatId);
@@ -1846,6 +1909,34 @@ async function handleTelegramUpdateInner(update: any) {
         updateSession(cbUserId, { cardTemplate: chosen });
 
         if (setupFlow === "print" || setupFlow === "pdf") {
+          const prefs = await getCustomerPreferences(cbUserId, { fresh: true }).catch(() => ({
+            cardTemplate: undefined,
+            photoStyle: undefined,
+          }));
+          const savedPhotoStyle = prefs.photoStyle || activeSession.photoStyle;
+          if (savedPhotoStyle) {
+            const nextState = setupFlow === "print" ? "WAITING_FOR_FAN" : "WAITING_FOR_PDF";
+            updateSession(cbUserId, {
+              state: nextState,
+              setupFlow,
+              cardTemplate: chosen,
+              photoStyle: savedPhotoStyle,
+            });
+            const savedLabel = formatSavedPreferencesLabel(chosen, savedPhotoStyle);
+            await Promise.all([
+              persistTemplate,
+              flushSessionPersistence(cbUserId),
+              sendTelegramPlainMessage(
+                cbChatId,
+                setupFlow === "print"
+                  ? `✅ Saved preferences (${savedLabel}).\n\nEnter your 16-digit Fayda FAN number.`
+                  : `✅ Saved preferences (${savedLabel}).\n\nNow upload the PDF document.`,
+                { reply_markup: MAIN_MENU_KEYBOARD }
+              ),
+            ]);
+            return;
+          }
+
           const templateNum = chosen.replace("template", "");
           updateSession(cbUserId, { state: "SELECTING_PHOTO_STYLE", setupFlow });
           await Promise.all([
@@ -2228,7 +2319,10 @@ async function handleTelegramUpdateInner(update: any) {
         return;
       }
 
-      await startCardSetupFlow(userId, chatId, "print");
+      await startCardSetupFlow(userId, chatId, "print", {
+        cardTemplate: customer.cardTemplate,
+        photoStyle: customer.photoStyle,
+      });
       return;
     }
 
@@ -2366,9 +2460,9 @@ async function handleTelegramUpdateInner(update: any) {
           console.log(`[Bot] Mapping Fayda response data...`);
           const idData = mapFaydaJsonResponseToIdData(verifyResponse.data);
           const selectedTemplate: CardTemplateId =
-            current.cardTemplate || customerRecord?.cardTemplate || "template1";
+            customerRecord?.cardTemplate || current.cardTemplate || "template1";
           const selectedPhotoStyle: BotPhotoStyle =
-            current.photoStyle || customerRecord?.photoStyle || "color";
+            customerRecord?.photoStyle || current.photoStyle || "color";
           const genId = `gen-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
           updateSession(userId, {
             state: "GENERATING_CARD",
